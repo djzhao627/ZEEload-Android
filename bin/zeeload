@@ -1,0 +1,552 @@
+#!/system/bin/sh
+# 极载 ZEEload · Android(root) 版
+# 用一台 root 安卓平板替代电脑：平板开热点 → iptables 把车机的 443 重定向到本机
+# mitmproxy（chroot Ubuntu + --emudhra）→ 注入假更新 + 替换下载 → 车机商店把目标 APK 当更新装上。
+#
+# 用法（需 root）：
+#   zeeload start /sdcard/app.apk [--pkg ALL] [--port 18080] [--iface wlan1] [--client 192.168.198.177]
+#   zeeload run   /sdcard/app.apk ...     # 前台模式，Ctrl-C 自动停止并恢复
+#   zeeload stop                          # 卸载规则、停 mitmproxy、归档日志
+#   zeeload status | log [-f] | diag | export
+#
+# 环境变量：ZEEKLOAD_IFACE 可强制指定热点接口
+
+set -u
+
+BASE=/data/local/zeeload
+ROOTFS=$BASE/rootfs
+RUN=$BASE/run
+STATE=$RUN/state
+OUT_ROOT=$ROOTFS/opt/zeeload/out
+MITM_PID_FILE_NAME=mitmdump.pid
+APK_IN_CHROOT=/opt/zeeload/apk/current.apk
+PORT_DEFAULT=18080
+LOG_MIRROR=/sdcard/zeeload/logs
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '警告：%s\n' "$*" >&2; }
+die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+
+need_root() {
+    [ "$(id -u)" = 0 ] || die "需要 root。请用 su 运行（在 Termux 里直接敲 zeeload 即可）。"
+}
+
+ensure_env() {
+    need_root
+    [ -x "$ROOTFS/opt/zeeload/venv/bin/mitmdump" ] || die "mitmproxy 尚未安装：$ROOTFS/opt/zeeload/venv/bin/mitmdump 不存在"
+    [ -f "$ROOTFS/opt/zeeload/addon/zeekr_log.py" ] || die "缺少 addon：$ROOTFS/opt/zeeload/addon/zeekr_log.py"
+    mkdir -p "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$RUN" "$OUT_ROOT"
+    mountpoint -q "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null
+    mountpoint -q "$ROOTFS/sys" 2>/dev/null || mount -t sysfs sysfs "$ROOTFS/sys" 2>/dev/null
+    mountpoint -q "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
+}
+
+chroot_run() {
+    # 以干净环境在 Ubuntu chroot 里执行命令
+    chroot "$ROOTFS" /usr/bin/env -i \
+        HOME=/root \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+        "$@"
+}
+
+iface_ip4() {
+    ip -4 -o addr show dev "$1" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1
+}
+
+detect_ap_if() {
+    if [ -n "${AP_IF_OPT:-}" ]; then printf '%s\n' "$AP_IF_OPT"; return 0; fi
+    if [ -n "${ZEEKLOAD_IFACE:-}" ]; then printf '%s\n' "$ZEEKLOAD_IFACE"; return 0; fi
+    local ap
+    ap=$(dumpsys wifi 2>/dev/null | sed -n 's/.*mApInterfaceName: *//p' | head -n 1 | tr -d ' \r')
+    if [ -n "$ap" ]; then printf '%s\n' "$ap"; return 0; fi
+    # 兜底：有 192.168.x IPv4 的非默认路由网卡
+    local defdev cand
+    defdev=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    for cand in $(ip -o -4 addr show up 2>/dev/null | sed -n 's/^[0-9]*: \([^ ]*\) .*inet 192\.168\..*/\1/p'); do
+        [ "$cand" != "$defdev" ] && { printf '%s\n' "$cand"; return 0; }
+    done
+    return 1
+}
+
+upstream_desc() {
+    local defdev defip
+    defdev=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    defip=$(iface_ip4 "$defdev")
+    printf '%s%s' "${defdev:-未知}" "${defip:+ ($defip)}"
+}
+
+port_listening() {
+    ss -ltn 2>/dev/null | grep -q "[:.]$1 "
+}
+
+rule_nat() {
+    # $1=add|del $2=iface $3=port $4=client(可空)
+    if [ -n "${4:-}" ]; then
+        iptables -t nat "$1" PREROUTING -i "$2" -s "$4" -p tcp --dport 443 -j REDIRECT --to-ports "$3"
+    else
+        iptables -t nat "$1" PREROUTING -i "$2" -p tcp --dport 443 -j REDIRECT --to-ports "$3"
+    fi
+}
+
+rule_quic() {
+    if [ -n "${4:-}" ]; then
+        iptables "$1" FORWARD -i "$2" -s "$4" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+    else
+        iptables "$1" FORWARD -i "$2" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+    fi
+}
+
+add_rules() {
+    local ifc=$1 port=$2 client=${3:-} i
+    # TCP/443：热点进来的全部 REDIRECT 到本机 mitmproxy 透明端口
+    if ! rule_nat -C "$ifc" "$port" "$client" 2>/dev/null; then
+        rule_nat -I "$ifc" "$port" "$client" || return 1
+    fi
+    # 位置：插到最前面（-I 默认第 1 条）
+    if [ "${KEEP_QUIC:-0}" = "0" ]; then
+        if ! rule_quic -C "$ifc" "$client" 2>/dev/null; then
+            rule_quic -I "$ifc" "$client" || return 1
+        fi
+    fi
+    return 0
+}
+
+del_rules() {
+    local ifc=$1 port=$2 client=${3:-} i
+    [ -n "$ifc" ] || return 0
+    i=0
+    while [ $i -lt 8 ]; do
+        if [ -n "$port" ] && rule_nat -D "$ifc" "$port" "$client" 2>/dev/null; then :; else break; fi
+        i=$((i + 1))
+    done
+    i=0
+    while [ $i -lt 8 ]; do
+        if rule_quic -D "$ifc" "$client" 2>/dev/null; then :; else break; fi
+        i=$((i + 1))
+    done
+}
+
+# ---------- 停止 ----------
+stop_session() {
+    local quiet=${1:-0} ap_if port stamp pid client out_host src=0
+    ensure_env
+    if [ -f "$STATE" ]; then
+        . "$STATE"
+        src=1
+    fi
+    if [ -n "${AP_IF:-}" ]; then
+        del_rules "$AP_IF" "${PORT:-}" "${CLIENT:-}" || true
+        [ "$quiet" = 1 ] || say "[ok] 已卸载转发规则（$AP_IF:443 -> :${PORT:-}）"
+    fi
+    # 兜底：即便 state 丢了，也把本工具残留的 mitmdump 清掉
+    if [ -z "${STAMP:-}" ]; then
+        STAMP=$(ls -1 "$OUT_ROOT" 2>/dev/null | tail -n 1)
+    fi
+    pid=""
+    if [ -n "${STAMP:-}" ] && [ -f "$OUT_ROOT/$STAMP/$MITM_PID_FILE_NAME" ]; then
+        pid=$(cat "$OUT_ROOT/$STAMP/$MITM_PID_FILE_NAME" 2>/dev/null)
+    fi
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null
+        sleep 1
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    fi
+    if [ "$src" = 0 ]; then
+        pkill -f "/opt/zeeload/venv/bin/mitmdump" 2>/dev/null
+    fi
+    # 归档日志到 /sdcard/zeeload/logs/<stamp>（失败不影响停止）
+    if [ -n "${STAMP:-}" ] && [ -d "$OUT_ROOT/$STAMP" ]; then
+        out_host="$OUT_ROOT/$STAMP"
+        mkdir -p "$LOG_MIRROR/$STAMP" 2>/dev/null
+        cp -r "$out_host"/. "$LOG_MIRROR/$STAMP/" 2>/dev/null
+        [ "$quiet" = 1 ] || say "[ok] 本次日志：$LOG_MIRROR/$STAMP（原始目录 $out_host）"
+    fi
+    rm -f "$STATE"
+    [ "$quiet" = 1 ] || say "[ok] 已停止 mitmproxy，网络恢复正常（脚本退出/停止后车机不再被劫持）"
+}
+
+# ---------- 启动 ----------
+cmd_start() {
+    local apk="" pkg=ALL port=$PORT_DEFAULT iface_opt="" client="" only_zeekr=0 keep_quic=0 save_flows=0
+    local ap_if ap_ip size sha md5 stamp out_rel out_host state_tmp defdev
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --pkg) [ $# -ge 2 ] || die "--pkg 需要包名或 ALL"; pkg=$2; shift 2 ;;
+            --port) [ $# -ge 2 ] || die "--port 需要端口号"; port=$2; shift 2 ;;
+            --iface) [ $# -ge 2 ] || die "--iface 需要网卡名"; iface_opt=$2; shift 2 ;;
+            --client) [ $# -ge 2 ] || die "--client 需要车机 IP"; client=$2; shift 2 ;;
+            --only-zeekr) only_zeekr=1; shift ;;
+            --keep-quic) keep_quic=1; shift ;;
+            --save-flows) save_flows=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "未知参数：$1" ;;
+            *) if [ -z "$apk" ]; then apk=$1; shift; else die "多余的参数：$1"; fi ;;
+        esac
+    done
+    [ -n "$apk" ] || { usage; die "缺少 APK 路径"; }
+    [ -f "$apk" ] || die "APK 不存在：$apk"
+    apk=$(cd "$(dirname "$apk")" && pwd)/$(basename "$apk")
+    [ "$(head -c 2 "$apk")" = "PK" ] || die "$apk 不是 APK/ZIP 文件（文件头不是 PK）"
+
+    ensure_env
+    case "$port" in ''|*[!0-9]*) die "--port 必须是数字";; esac
+
+    # 上一轮还在跑就先停掉
+    if [ -f "$STATE" ]; then
+        say "[..] 发现上一次会话仍在运行，先停止并清理"
+        stop_session 1
+    fi
+
+    AP_IF_OPT=$iface_opt
+    ap_if=$(detect_ap_if) || die "找不到正在开启的热点接口。请先在系统设置里打开「个人热点」，或用 --iface 指定（如 --iface wlan1）"
+    ap_ip=$(iface_ip4 "$ap_if")
+    [ -n "$ap_ip" ] || die "热点接口 $ap_if 没有 IPv4 地址，热点可能没开好"
+    if [ -n "$client" ]; then
+        case "$client" in *.*.*.*) : ;; *) die "--client 需要 IPv4 地址";; esac
+    fi
+
+    say "== 环境预检 =="
+    say "热点接口：$ap_if ($ap_ip)   上游：$(upstream_desc)"
+    command -v mitmdump >/dev/null 2>&1 || true
+    chroot_run /opt/zeeload/venv/bin/mitmdump --version 2>/dev/null | sed -n '1p' | sed 's/^/ /'
+    if port_listening "$port"; then
+        # 刚 stop 后立刻 start（例如运行中换 APK 自动重启）时，旧进程可能还在退出，稍等再判
+        local w=0
+        while port_listening "$port" && [ $w -lt 6 ]; do
+            sleep 0.4
+            w=$((w + 1))
+        done
+    fi
+    if port_listening "$port"; then
+        die "端口 $port 已被占用（可换 --port）"
+    fi
+
+    size=$(stat -c %s "$apk")
+    sha=$(sha256sum "$apk" | cut -d' ' -f1)
+    md5=$(md5sum "$apk" | cut -d' ' -f1)
+    stamp=$(date +%Y%m%d-%H%M%S)
+    out_rel=/opt/zeeload/out/$stamp
+    out_host=$OUT_ROOT/$stamp
+    mkdir -p "$out_host"
+    mkdir -p "$ROOTFS/opt/zeeload/apk" "$ROOTFS/opt/zeeload/mitm-config"
+
+    say "== 目标 APK =="
+    say "  $apk"
+    say "  大小：$size 字节   sha256：$sha"
+    say "  注入包：$pkg"
+    say "[..] 复制 APK 到 chroot（/opt/zeeload/apk/current.apk）"
+    rm -f "$ROOTFS$APK_IN_CHROOT"
+    cp "$apk" "$ROOTFS$APK_IN_CHROOT" || die "复制 APK 失败（空间不足？）"
+    chmod 644 "$ROOTFS$APK_IN_CHROOT"
+
+    # ---- 组装 mitmdump 参数（与 macOS 主流程一致：全量解密 + 全量 443 劫持）----
+    set -- /opt/zeeload/venv/bin/mitmdump \
+        --mode transparent \
+        --emudhra \
+        --listen-host 0.0.0.0 \
+        --listen-port "$port" \
+        --set "confdir=/opt/zeeload/mitm-config" \
+        --set connection_strategy=lazy \
+        --set stream_large_bodies=2m \
+        --set block_global=false \
+        -s /opt/zeeload/addon/zeekr_log.py \
+        --set "zeekr_out=$out_rel" \
+        --set "zeekr_hosts=zeekrlife.com" \
+        --set "zeekr_inject_pkg=$pkg" \
+        --set "zeekr_replace_apk=$APK_IN_CHROOT" \
+        --set "zeekr_override_sha256=$sha" \
+        --set "zeekr_override_md5=$md5"
+    [ "$only_zeekr" = 1 ] && set -- "$@" --allow-hosts 'zeekrlife\.com'
+    [ "$save_flows" = 1 ] && set -- "$@" -w "/opt/zeeload/out/$stamp/flows.mitm"
+
+    say "[..] 启动 mitmproxy（透明模式 + --emudhra）"
+    setsid nohup chroot "$ROOTFS" /usr/bin/env -i \
+        HOME=/root \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+        PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 \
+        /bin/bash -c 'echo $$ > '"$out_rel"'/mitmdump.pid; exec "$@"' _ "$@" \
+        >> "$out_host/mitm.log" 2>&1 < /dev/null &
+
+    local i=0 ok=0
+    while [ $i -lt 25 ]; do
+        if [ -f "$out_host/mitmdump.pid" ] && port_listening "$port"; then ok=1; break; fi
+        sleep 0.4
+        i=$((i + 1))
+    done
+    if [ "$ok" != 1 ]; then
+        say "mitmproxy 启动失败，日志如下："
+        tail -n 25 "$out_host/mitm.log" 2>/dev/null
+        rm -f "$STATE"
+        exit 1
+    fi
+    say "[ok] mitmproxy 已监听 0.0.0.0:$port（PID $(cat "$out_host/mitmdump.pid" 2>/dev/null)）"
+
+    # ---- 加 iptables 规则 ----
+    KEEP_QUIC=$keep_quic
+    if ! add_rules "$ap_if" "$port" "$client"; then
+        warn "添加 iptables 规则失败，回滚"
+        del_rules "$ap_if" "$port" "$client"
+        stop_session 1
+        die "无法添加 iptables 规则（设备可能没有 nat 表权限？）"
+    fi
+    state_tmp=$STATE.tmp
+    {
+        printf 'AP_IF=%s\n' "$ap_if"
+        printf 'AP_IP=%s\n' "$ap_ip"
+        printf 'PORT=%s\n' "$port"
+        printf 'STAMP=%s\n' "$stamp"
+        printf 'CLIENT=%s\n' "$client"
+        printf 'OUT_HOST=%s\n' "$out_host"
+        printf 'KEEP_QUIC=%s\n' "$keep_quic"
+    } > "$state_tmp"
+    mv "$state_tmp" "$STATE"
+
+    say "[ok] 已加转发规则：$ap_if 上的 TCP/443 -> 本机 :$port${client:+（仅来源 $client）}"
+    [ "$keep_quic" = 0 ] && say "[ok] 已丢弃/拒绝热点侧 UDP/443（QUIC），逼商店走可解密的 TCP"
+    say ""
+    say "== 接下来在车机上操作 =="
+    say "  1) 车机连上本平板的热点（$ap_if / $ap_ip）"
+    say "  2) 打开应用商店 → 点开任意一个应用的详情页（让商店实时拉一次元数据）"
+    say "  3) 本机日志出现 [inject-update] ... 已武装 后，在详情页点「更新/安装」"
+    say "  4) 出现 [replace-apk] 以 current.apk 替换下载，等进度走完即安装完成"
+    say ""
+    say "本机看日志：zeeload log -f     停止并恢复网络：zeeload stop"
+    say "日志目录：$out_host"
+
+    if [ "${RUN_FOREGROUND:-0}" = 1 ]; then
+        say ""
+        say "[..] 前台模式：Ctrl-C 结束并自动恢复"
+        trap 'say ""; say "收到中断，正在清理…"; stop_session 0; exit 130' INT TERM HUP
+        tail -n 20 -f "$out_host/mitm.log" &
+        wait $!
+        stop_session 0
+    fi
+}
+
+# ---------- 状态 / 日志 / 诊断 ----------
+cmd_status() {
+    ensure_env
+    if [ -f "$STATE" ]; then
+        . "$STATE"
+        say "会话：运行中  stamp=$STAMP  iface=$AP_IF($AP_IP)  port=$PORT  client=${CLIENT:-全部}"
+        local pid
+        pid=$(cat "$OUT_HOST/mitmdump.pid" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            say "mitmproxy：运行中 PID=$pid"
+        else
+            say "mitmproxy：进程不在（可能已退出）"
+        fi
+        port_listening "$PORT" && say "端口 $PORT：监听中" || say "端口 $PORT：未监听"
+        say "转发规则："
+        iptables -t nat -S PREROUTING 2>/dev/null | grep -E "REDIRECT.*$PORT" | sed 's/^/  /'
+        iptables -S FORWARD 2>/dev/null | grep -E "udp.*dport 443.*REJECT" | sed 's/^/  /'
+        say "日志：$OUT_HOST/mitm.log"
+    else
+        say "会话：未运行"
+    fi
+    say "热点接口：$(detect_ap_if 2>/dev/null || echo 未检测到)   上游：$(upstream_desc)"
+}
+
+cmd_log() {
+    ensure_env
+    [ -f "$STATE" ] || die "当前没有运行中的会话（先 zeeload start <apk>）"
+    . "$STATE"
+    local f="$OUT_HOST/mitm.log"
+    [ -f "$f" ] || die "找不到日志：$f"
+    if [ "${1:-}" = "-f" ]; then
+        tail -n 30 -f "$f"
+    else
+        tail -n "${1:-40}" "$f"
+    fi
+}
+
+cmd_diag() {
+    ensure_env
+    say "== 设备 =="
+    say "型号：$(getprop ro.product.model)  Android $(getprop ro.build.version.release) (SDK $(getprop ro.build.version.sdk))  ABI $(getprop ro.product.cpu.abi)"
+    say "SELinux：$(getenforce)  root：$(id -u)"
+    say "== 网络 =="
+    say "ip -4 addr:"
+    ip -4 -o addr show up 2>/dev/null | sed 's/^/  /'
+    say "热点接口：$(detect_ap_if 2>/dev/null || echo 未检测到)   上游：$(upstream_desc)"
+    say "热点已连设备（邻居表）："
+    _apcur=$(detect_ap_if 2>/dev/null || true)
+    [ -n "$_apcur" ] && ip neigh show dev "$_apcur" 2>/dev/null | sed 's/^/  /'
+    say "== 组件 =="
+    chroot_run /opt/zeeload/venv/bin/mitmdump --version 2>/dev/null | sed 's/^/  /'
+    say "addon：$(ls -la "$ROOTFS/opt/zeeload/addon/zeekr_log.py" 2>/dev/null)"
+    say "APK：$(ls -la "$ROOTFS/opt/zeeload/apk/current.apk" 2>/dev/null)"
+    say "chroot 可用空间：$(df -h /data/local/zeeload 2>/dev/null | awk 'NR==2{print $4}')"
+    say "== iptables 相关 =="
+    iptables -t nat -S PREROUTING 2>/dev/null | sed 's/^/  /'
+    iptables -S FORWARD 2>/dev/null | sed 's/^/  /' | head -n 12
+    say "== 会话 =="
+    cmd_status
+    if [ -f "$STATE" ]; then
+        . "$STATE"
+        say "== mitm.log 末尾 =="
+        tail -n 15 "$OUT_HOST/mitm.log" 2>/dev/null
+    fi
+}
+
+# ---------- 导出日志（排障用） ----------
+cmd_export() {
+    ensure_env
+    local stamp zipname outdir stage pyfile zip_host out_zip ok_zip=0 n d i apk_uid
+    stamp=$(date +%Y%m%d-%H%M%S)
+    zipname="zeeload-logs-$stamp.zip"
+    outdir=/sdcard/zeeload/export
+    stage="$ROOTFS/tmp/zl-export-$stamp"
+    zip_host="$ROOTFS/tmp/$zipname"
+    pyfile="$ROOTFS/tmp/zl-mkzip.py"
+    mkdir -p "$outdir" 2>/dev/null
+    rm -rf "$stage" 2>/dev/null
+    mkdir -p "$stage/logs" "$stage/engine" 2>/dev/null
+
+    # 1) 诊断信息（设备/网络/组件/iptables/会话/mitm.log 末尾）
+    cmd_diag > "$stage/diag.txt" 2>&1
+
+    # 2) 会话状态、应用配置与版本指纹
+    {
+        say "export_time: $(date '+%Y-%m-%d %H:%M:%S %z')"
+        say "device: $(getprop ro.product.model) / $(getprop ro.build.display.id) / Android $(getprop ro.build.version.release)"
+        say "zeeload_script_sha256: $(sha256sum "$BASE/bin/zeeload" 2>/dev/null | cut -d' ' -f1)"
+        say "addon_sha256: $(sha256sum "$ROOTFS/opt/zeeload/addon/zeekr_log.py" 2>/dev/null | cut -d' ' -f1)"
+        say "state_present: $([ -f "$STATE" ] && echo yes || echo no)"
+        say "---- state ----"
+        cat "$STATE" 2>/dev/null
+        say ""
+        say "---- app prefs (/data/data/com.zeeload.app/shared_prefs/zeeload.xml) ----"
+        cat /data/data/com.zeeload.app/shared_prefs/zeeload.xml 2>/dev/null
+        say ""
+        say "---- chroot apk ----"
+        ls -la "$ROOTFS/opt/zeeload/apk/" 2>/dev/null
+    } > "$stage/meta.txt" 2>&1
+
+    # 3) 当前会话的完整 mitm.log
+    if [ -f "$STATE" ]; then
+        . "$STATE"
+        [ -f "$OUT_HOST/mitm.log" ] && cp "$OUT_HOST/mitm.log" "$stage/current-mitm.log" 2>/dev/null
+        [ -f "$OUT_HOST/mitmdump.pid" ] && cp "$OUT_HOST/mitmdump.pid" "$stage/current-mitmdump.pid" 2>/dev/null
+    fi
+
+    # 4) 最近的历史会话日志（最多 6 次，来自停止时归档的 /sdcard/zeeload/logs）
+    i=0
+    for d in $(ls -1dt "$LOG_MIRROR"/*/ 2>/dev/null | head -n 6); do
+        [ -d "$d" ] || continue
+        n=$(basename "$d")
+        mkdir -p "$stage/logs/$n" 2>/dev/null
+        cp "$d"/* "$stage/logs/$n/" 2>/dev/null
+        i=$((i + 1))
+    done
+    say "历史会话日志：已打包 $i 次"
+
+    # 5) 引擎脚本本身（便于确认版本）
+    cp "$BASE/bin/zeeload" "$stage/engine/zeeload" 2>/dev/null
+    cp "$ROOTFS/opt/zeeload/addon/zeekr_log.py" "$stage/engine/zeekr_log.py" 2>/dev/null
+
+    # 6) 最近 logcat（过滤与本次相关的行）
+    (logcat -d -t 1200 -v time 2>/dev/null | grep -i -E 'zeeload|Magisk|mitmproxy|zeekr|AndroidRuntime' | tail -n 250) > "$stage/logcat.txt" 2>&1
+
+    # 7) 包内说明
+    cat > "$stage/README.txt" <<'TXT'
+极载 ZEEload 日志包（排障用）
+================================
+这个压缩包里是平板端 ZEEload 的运行记录，用来定位问题：
+
+  diag.txt            一键诊断：设备、网络、热点接口、iptables 规则、会话状态
+  meta.txt            会话 state、App 选项、脚本/addon 版本指纹
+  current-mitm.log    本次（若还在运行）的完整 mitmproxy 日志
+  logs/<时间戳>/      最近几次会话归档的 mitmproxy 日志
+  logcat.txt          最近与 zeeload/Magisk 相关的系统日志
+  engine/             当前的 zeeload 脚本与 zeekr_log.py（用于核对版本）
+
+反馈问题时请说明：
+  1. 车机型号 / 系统版本
+  2. 做到哪一步（启动失败？车机没流量？没有 [inject-update]？安装失败？）
+  3. App 状态提示文字与日志最后几行
+
+本包不含账号密码；分享前可自行打开检查。
+TXT
+
+    # 8) 打包：优先 chroot 里的 python3 打标准 zip，失败退回 tar.gz
+    cat > "$pyfile" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        files.sort()
+        for f in files:
+            p = os.path.join(root, f)
+            z.write(p, os.path.relpath(p, src))
+PY
+    chroot_run /usr/bin/python3 /tmp/zl-mkzip.py "/tmp/zl-export-$stamp" "/tmp/$zipname" >/dev/null 2>&1
+    if [ -s "$zip_host" ]; then
+        ok_zip=1
+        out_zip="$outdir/$zipname"
+        cp "$zip_host" "$out_zip" 2>/dev/null
+    else
+        zipname="zeeload-logs-$stamp.tar.gz"
+        out_zip="$outdir/$zipname"
+        tar -cf - -C "$stage" . 2>/dev/null | gzip -9 > "$out_zip" 2>/dev/null
+    fi
+    [ -s "$out_zip" ] || { rm -rf "$stage" "$pyfile" "$zip_host" 2>/dev/null; die "打包日志失败（空间不足？）"; }
+    chmod 644 "$out_zip" 2>/dev/null
+    rm -rf "$stage" "$pyfile" "$zip_host" 2>/dev/null
+
+    say "[ok] 日志包已生成：$out_zip"
+    say "     大小：$(stat -c %s "$out_zip" 2>/dev/null) 字节"
+    say "     把这个文件发给 buddy（在 WorkBuddy 对话里直接上传），并说明卡在哪一步。"
+}
+
+usage() {
+    cat <<'TXT'
+极载 ZEEload · Android(root) 版
+
+用法：
+  zeeload start <apk> [选项]   后台启动：劫持热点 443 → mitmproxy → 注入+替换
+  zeeload run   <apk> [选项]   前台启动，Ctrl-C 自动停止并恢复
+  zeeload stop                 卸载 iptables 规则、停止 mitmproxy、归档日志到 /sdcard/zeeload/logs
+  zeeload status               查看当前会话、监听端口与规则
+  zeeload log [-f]             查看 mitmproxy 日志（-f 跟随）
+  zeeload diag                 一键诊断信息
+  zeeload export               收集诊断+最近日志打成 zip 到 /sdcard/zeeload/export/（反馈问题用）
+
+选项：
+  --pkg <包名|ALL>   注入哪个「已安装应用」的更新条目，默认 ALL
+  --port <端口>      mitmproxy 透明监听端口，默认 18080
+  --iface <网卡>     手动指定热点接口（默认自动探测 mApInterfaceName，如 wlan1）
+  --client <IP>      只劫持来自该 IP 的流量（车机 IP，默认热点内全部设备）
+  --only-zeekr       只解密 *.zeekrlife.com，其余域名按 SNI 透传（默认全量解密，与上游主流程一致）
+  --keep-quic        不拒绝 UDP/443（默认拒绝，逼商店回退 TCP）
+  --save-flows       额外保存 flows.mitm（体积较大）
+
+前置条件：平板已开热点并能上网；车机连上该热点；车机系统仍信任 eMudhra 根/中间证书。
+仅用于你自己的车辆。退出即恢复，不改车机系统、不装证书。
+TXT
+}
+
+case "${1:-}" in
+    start)
+        shift
+        cmd_start "$@"
+        ;;
+    run)
+        shift
+        RUN_FOREGROUND=1
+        cmd_start "$@"
+        ;;
+    stop)
+        stop_session 0
+        ;;
+    status) cmd_status ;;
+    log) shift; cmd_log "$@" ;;
+    diag) cmd_diag ;;
+    export) cmd_export ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 1 ;;
+esac

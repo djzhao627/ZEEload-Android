@@ -1,0 +1,3 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Termux 入口：把参数安全转义后交给 root 侧的 /data/local/zeeload/bin/zeeload
+exec su -c "/data/local/zeeload/bin/zeeload $(printf '%q ' "$@")"

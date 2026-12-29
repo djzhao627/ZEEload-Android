@@ -1,0 +1,14 @@
+# 构建产物与本地工具链（build/sdk、keystore、out 等）
+build/
+*.idsig
+zeeload-app.apk
+
+# 上游 ZEELoad 参考副本（不随本仓库分发）
+ref/
+
+# Python / 系统杂项
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
