@@ -2,6 +2,12 @@
 
 把 [lsyhsxn/ZEELoad](https://github.com/lsyhsxn/ZEELoad) 的「透明劫持 + eMudhra 解密 + 注入假更新 + 流式替换 APK」整套流程搬到一台已 root 的安卓平板（当前目标设备：联想拯救者 Y700 `TB-9707F`，Android 13 / arm64，Magisk Delta 27001）。
 
+## 下载
+
+- **App**：本仓库 [Releases](https://github.com/djzhao627/ZEEload-Android/releases) 提供 `zeeload-app.apk`（当前 v1.2，debug 签名，minSdk 26 / targetSdk 34）。
+- **源码**：本仓库包含主控脚本 `bin/zeeload`、addon `addon/zeekr_log.py` 与 App 源码 `app/`。
+- App 是图形前端，**不含** chroot 引擎；平板上需要先有 `/data/local/zeeload`（Ubuntu chroot + mitmproxy 12.3 + 依赖，见下方「平板上的实际部署」）。
+
 ## 平板上的实际部署
 
 | 位置 | 内容 |
