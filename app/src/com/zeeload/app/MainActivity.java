@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
 
     private View dot;
     private TextView tvStatus, tvHint, tvDetail, tvApkName, tvApkInfo, tvLog;
-    private TextView btnPickApk, btnStart, btnStop, btnDiag, btnHelp, btnExport, btnCapture;
+    private TextView btnPickApk, btnStart, btnStop, btnDiag, btnHelp, btnExport, btnCapture, btnEnv;
     private EditText etPkg, etClient;
     private CheckBox cbOnly;
     private ScrollView logScroll;
@@ -139,6 +139,7 @@ public class MainActivity extends Activity {
         btnHelp = findViewById(R.id.btnHelp);
         btnExport = findViewById(R.id.btnExport);
         btnCapture = findViewById(R.id.btnCapture);
+        btnEnv = findViewById(R.id.btnEnv);
         etPkg = findViewById(R.id.etPkg);
         etClient = findViewById(R.id.etClient);
         cbOnly = findViewById(R.id.cbOnlyZeekr);
@@ -185,6 +186,11 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(MainActivity.this, CaptureActivity.class));
             }
         });
+        btnEnv.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, EnvActivity.class));
+            }
+        });
 
         updateButtons();
         initRoot();
@@ -194,7 +200,33 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        // 从「环境」页部署完引擎回来：重新检查一次环境是否已就绪
+        if (rootOk && !envOk && !busy) recheckEnv();
         schedulePoll(150);
+    }
+
+    /** 重新检查引擎是否就绪（从环境页返回时用）。 */
+    private void recheckEnv() {
+        exec.execute(new Runnable() {
+            @Override
+            public void run() {
+                final boolean ok = root.exec("test -x " + ZEELOAD + " && test -x " + ENV_MITM
+                        + " && test -f /data/local/zeeload/rootfs/opt/zeeload/addon/zeekr_log.py && echo ENV_OK", 10000)
+                        .contains("ENV_OK");
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (ok && !envOk) {
+                            envOk = true;
+                            lastLog = "";
+                        }
+                        updateButtons();
+                        schedulePoll(100);
+                    }
+                });
+            }
+        });
     }
 
     @Override
@@ -257,7 +289,7 @@ public class MainActivity extends Activity {
                         if (!env) {
                             setDotColor(R.color.status_err);
                             tvStatus.setText("运行环境未就绪");
-                            tvHint.setText("找不到平板上的 chroot 引擎（mitmproxy / addon），请确认 /data/local/zeeload 完整。");
+                            tvHint.setText("找不到平板上的 chroot 引擎（mitmproxy / addon）。点标题栏「环境」检测环境并一键部署引擎。");
                         }
                         updateButtons();
                         schedulePoll(100);
@@ -311,7 +343,7 @@ public class MainActivity extends Activity {
             setDotColor(R.color.status_idle);
             tvStatus.setText("空闲");
             if (!envOk) {
-                tvHint.setText("运行环境未就绪，无法启动。");
+                tvHint.setText("运行环境未就绪：点标题栏「环境」检测并一键部署引擎。");
             } else if (detail.contains("未检测到")) {
                 tvHint.setText("请先在系统设置里打开「个人热点」，再选 APK 并启动。");
             } else {
@@ -692,9 +724,21 @@ public class MainActivity extends Activity {
 
         addHelpCard(box, "开始前准备",
                 "1. 本应用已获得 root（Magisk 授权；若开了 SuList 白名单模式，要让「极载 ZEEload」在名单里）。\n"
-                        + "2. 平板已打开「个人热点」，并且自己能上网（Wi-Fi 中继或移动数据）。\n"
-                        + "3. 目标 APK 已放在平板存储里（如 Download 目录）。\n"
-                        + "4. 车机连上平板热点（热点名见系统设置）。");
+                        + "2. 点标题栏「环境」做一次环境检测：会逐项检查 root / 架构 / 系统版本 / 引擎 / mitmproxy / iptables / 热点 / 上游 / 空间；"
+                        + "如果引擎还没部署，页面上可以直接「在线下载并部署」或「从本地导入引擎包」。\n"
+                        + "3. 平板已打开「个人热点」，并且自己能上网（Wi-Fi 中继或移动数据）。\n"
+                        + "4. 目标 APK 已放在平板存储里（如 Download 目录）。\n"
+                        + "5. 车机连上平板热点（热点名见系统设置）。");
+
+        addHelpCard(box, "环境检测与部署引擎（标题栏「环境」）",
+                "「环境」页逐项检测并给出处理办法：\n"
+                        + "· root：未授权 → 到 Magisk / KernelSU 超级用户列表允许本应用（SuList 模式加入白名单），再点「重新检测」。\n"
+                        + "· 引擎文件 / mitmproxy / addon：未部署 → 点「在线下载并部署」（从 GitHub Releases 下载约 76 MB，解压后约 260 MB，"
+                        + "写入 /data/local/zeeload），或把 zeeload-engine-arm64.tar.gz 拷到平板后点「从本地导入引擎包」。\n"
+                        + "· CPU 架构 / 系统版本：需要 arm64 设备 + Android 8.0 及以上，不满足无法使用。\n"
+                        + "· iptables nat：不可用说明设备 ROM 不支持透明重定向，软件无法绕过。\n"
+                        + "· 热点接口 / 上游网络 / 存储空间：只是警告或空间不足提示，按页面上「不合格时怎么办」处理即可。\n"
+                        + "· 全部通过后回主页即可侧载，或进「抓包」页抓包；改完系统设置后记得回来点「重新检测」。");
 
         addHelpCard(box, "操作步骤",
                 "① 点「选择 APK 文件」，在文件选择器里选目标 .apk，等显示大小与 SHA-256。\n"

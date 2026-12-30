@@ -32,9 +32,16 @@ CAP_ADDON=/opt/zeeload/addon/capture_log.py
 CAP_PORT_DEFAULT=18081
 CAP_EXPORT_DIR=/sdcard/zeeload/capture-export
 
+SCRIPT_VERSION=1.4.0
 say() { printf '%s\n' "$*"; }
 warn() { printf '警告：%s\n' "$*" >&2; }
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+
+# envcheck 计数与输出（[OK]/[WARN]/[FAIL] 前缀供 App 解析）
+EC_OK=0; EC_WARN=0; EC_BAD=0
+ec_ok() { EC_OK=$((EC_OK + 1)); say "[OK] $*"; }
+ec_warn() { EC_WARN=$((EC_WARN + 1)); say "[WARN] $*"; }
+ec_bad() { EC_BAD=$((EC_BAD + 1)); say "[FAIL] $*"; }
 
 need_root() {
     [ "$(id -u)" = 0 ] || die "需要 root。请用 su 运行（在 Termux 里直接敲 zeeload 即可）。"
@@ -47,7 +54,30 @@ ensure_env() {
     mkdir -p "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$RUN" "$OUT_ROOT"
     mountpoint -q "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null
     mountpoint -q "$ROOTFS/sys" 2>/dev/null || mount -t sysfs sysfs "$ROOTFS/sys" 2>/dev/null
-    mountpoint -q "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
+    # chroot 的 /dev 用独立 tmpfs + 只绑定必要设备节点（不再把真实 /dev 整个 bind 进去），
+    # 这样即使有人对 rootfs 执行 rm -rf，也只会删到 chroot 自己的 tmpfs，不会误删平板 /dev 下的设备节点。
+    if ! mountpoint -q "$ROOTFS/dev" 2>/dev/null; then
+        if mount -t tmpfs -o mode=755,size=64k tmpfs "$ROOTFS/dev" 2>/dev/null; then
+            local _dn
+            for _dn in null zero full random urandom tty; do
+                [ -e "/dev/$_dn" ] || continue
+                [ -e "$ROOTFS/dev/$_dn" ] || touch "$ROOTFS/dev/$_dn" 2>/dev/null
+                mount --bind "/dev/$_dn" "$ROOTFS/dev/$_dn" 2>/dev/null
+            done
+        else
+            mount --bind /dev "$ROOTFS/dev" 2>/dev/null
+        fi
+    fi
+}
+
+# 会话结束后卸载 chroot 的 proc/sys/dev 挂载（不留挂载点，避免后续误删 rootfs 时波及真实设备节点）
+cleanup_mounts() {
+    local _m
+    for _m in "$ROOTFS/dev" "$ROOTFS/proc" "$ROOTFS/sys"; do
+        if mountpoint -q "$_m" 2>/dev/null; then
+            umount "$_m" 2>/dev/null || umount -l "$_m" 2>/dev/null || true
+        fi
+    done
 }
 
 chroot_run() {
@@ -172,6 +202,7 @@ stop_session() {
         [ "$quiet" = 1 ] || say "[ok] 本次日志：$LOG_MIRROR/$STAMP（原始目录 $out_host）"
     fi
     rm -f "$STATE"
+    cleanup_mounts
     [ "$quiet" = 1 ] || say "[ok] 已停止 mitmproxy，网络恢复正常（脚本退出/停止后车机不再被劫持）"
 }
 
@@ -609,6 +640,7 @@ cap_stop_session() {
         [ "$quiet" = 1 ] || say "[ok] 本次抓包数据：$CAP_ROOT/$STAMP（$(cap_count "$CAP_ROOT/$STAMP") 条，$(cap_size "$CAP_ROOT/$STAMP")）"
     fi
     rm -f "$CAP_STATE"
+    cleanup_mounts
     [ "$quiet" = 1 ] || say "[ok] 已停止抓包代理，网络恢复正常"
 }
 
@@ -1097,6 +1129,109 @@ PY
     die "打包抓包数据失败（空间不足？）"
 }
 
+# ---------- 环境检测（App「环境」页与命令行共用） ----------
+# 每行固定前缀：[OK] / [WARN] / [FAIL]；存在 FAIL 时退出码为 1。
+# 不调用 ensure_env（允许引擎尚未部署时也能给出完整检测结果）。
+cmd_envcheck() {
+    EC_OK=0; EC_WARN=0; EC_BAD=0
+    need_root
+
+    local arch rel sdk mv ver major minor defdev ap_if ap_ip kb freemb
+
+    ec_ok "root 权限：已获得（uid=0）"
+
+    arch=$(uname -m 2>/dev/null | tr -d '\r')
+    case "$arch" in
+        aarch64|arm64) ec_ok "CPU 架构：$arch" ;;
+        *) ec_bad "CPU 架构：${arch:-未知} —— 引擎包只支持 arm64（aarch64）设备" ;;
+    esac
+
+    rel=$(getprop ro.build.version.release 2>/dev/null | tr -d '\r')
+    sdk=$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r')
+    case "$sdk" in ''|*[!0-9]*) sdk=0 ;; esac
+    if [ "$sdk" -ge 26 ]; then
+        ec_ok "系统版本：Android ${rel:-?}（API $sdk）"
+    else
+        ec_bad "系统版本：Android ${rel:-?}（API ${sdk:-?}）—— 需要 Android 8.0 及以上"
+    fi
+
+    if [ -x "$ROOTFS/bin/bash" ] && [ -x "$ROOTFS/opt/zeeload/venv/bin/mitmdump" ]; then
+        ec_ok "引擎文件：chroot（Ubuntu 24.04）与 mitmproxy 已就绪"
+    else
+        ec_bad "引擎文件：未部署（缺少 $ROOTFS/opt/zeeload/venv/bin/mitmdump）—— 需要下载/导入引擎包"
+    fi
+
+    if [ -x "$ROOTFS/opt/zeeload/venv/bin/mitmdump" ]; then
+        mv=$(chroot_run /opt/zeeload/venv/bin/mitmdump --version 2>/dev/null | sed -n 's/^Mitmproxy: *//p' | head -n 1 | tr -d '\r')
+        ver=${mv%% *}
+        major=${ver%%.*}
+        minor=${ver#*.}
+        minor=${minor%%.*}
+        case "$major" in ''|*[!0-9]*) major=0 ;; esac
+        case "$minor" in ''|*[!0-9]*) minor=0 ;; esac
+        if [ "$major" -gt 12 ] || { [ "$major" -eq 12 ] && [ "$minor" -ge 3 ]; }; then
+            ec_ok "mitmproxy：$ver（支持 --emudhra）"
+        elif [ -n "$mv" ]; then
+            ec_bad "mitmproxy：$ver —— 版本过低，需要 12.3 及以上（--emudhra 中间证书）"
+        else
+            ec_bad "mitmproxy：无法在 chroot 内运行 —— rootfs 不完整或架构不符，请重新部署引擎"
+        fi
+    fi
+
+    if [ -f "$ROOTFS/opt/zeeload/addon/zeekr_log.py" ] && [ -f "$ROOTFS/opt/zeeload/addon/capture_log.py" ]; then
+        ec_ok "addon：侧载注入（zeekr_log.py）与抓包（capture_log.py）均已就绪"
+    else
+        ec_bad "addon：缺少 zeekr_log.py 或 capture_log.py —— 请重新部署引擎或在 App 内重新打开本页自动同步"
+    fi
+
+    if iptables -t nat -L PREROUTING -n >/dev/null 2>&1; then
+        ec_ok "iptables nat 表：可用（可做 443 透明重定向）"
+    else
+        ec_bad "iptables nat 表：不可用 —— 设备内核/ROM 不支持 REDIRECT，无法劫持或抓包"
+    fi
+
+    ap_if=$(detect_ap_if 2>/dev/null || true)
+    ap_ip=""
+    if [ -n "$ap_if" ]; then ap_ip=$(iface_ip4 "$ap_if"); fi
+    if [ -n "$ap_if" ] && [ -n "$ap_ip" ]; then
+        ec_ok "热点接口：$ap_if（$ap_ip）"
+    else
+        ec_warn "热点接口：未开启或未探测到 —— 请在系统设置里打开「个人热点」（若已开仍报此项，可用 --iface 手动指定）"
+    fi
+
+    defdev=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    if [ -n "$defdev" ]; then
+        if [ -n "$ap_if" ] && [ "$defdev" = "$ap_if" ]; then
+            ec_warn "上游网络：默认路由走热点接口 $defdev —— 平板可能没有独立上网通道，建议「Wi-Fi 上网 + 热点」同时开"
+        else
+            ec_ok "上游网络：$defdev（$(iface_ip4 "$defdev")）"
+        fi
+    else
+        ec_warn "上游网络：没有默认路由 —— 平板当前无法上网，车机经热点也无法访问商店"
+    fi
+
+    kb=$(df -k /data 2>/dev/null | awk 'NR==2{print $4}' | tr -d '\r')
+    case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
+    freemb=$((kb / 1024))
+    if [ "$freemb" -ge 500 ]; then
+        ec_ok "存储空间：/data 剩余 ${freemb}MB"
+    elif [ "$freemb" -ge 300 ]; then
+        ec_warn "存储空间：/data 剩余 ${freemb}MB —— 够用但不宽裕（抓包数据也会占用空间）"
+    else
+        ec_bad "存储空间：/data 剩余 ${freemb}MB —— 空间不足（部署引擎约需 300MB，另需抓包空间）"
+    fi
+
+    if [ -f "$STATE" ] || [ -f "$CAP_STATE" ]; then
+        ec_warn "运行中的会话：已有侧载劫持或抓包会话正在运行 —— 请先在主页/抓包页点「停止」再重新检测"
+    else
+        ec_ok "运行状态：当前没有进行中的会话"
+    fi
+
+    ec_ok "引擎脚本：版本 $SCRIPT_VERSION（$BASE/bin/zeeload）"
+    say "小结：通过 $EC_OK 项 · 警告 $EC_WARN 项 · 失败 $EC_BAD 项"
+    [ "$EC_BAD" -eq 0 ]
+}
+
 cmd_capture() {
     local sub=${1:-}
     [ $# -gt 0 ] && shift
@@ -1126,6 +1261,7 @@ usage() {
   zeeload status               查看当前会话、监听端口与规则
   zeeload log [-f]             查看 mitmproxy 日志（-f 跟随）
   zeeload diag                 一键诊断信息
+  zeeload envcheck             环境检测：root/架构/系统/引擎/mitmproxy/iptables/热点/上游/空间（[OK]/[WARN]/[FAIL]，有 FAIL 退出码 1）
   zeeload export               收集诊断+最近日志打成 zip 到 /sdcard/zeeload/export/（反馈问题用）
 
 抓包模式（与劫持会话互斥，独立端口 18081 / 独立数据目录）：
@@ -1177,6 +1313,7 @@ case "${1:-}" in
     status) cmd_status ;;
     log) shift; cmd_log "$@" ;;
     diag) cmd_diag ;;
+    envcheck) cmd_envcheck ;;
     export) cmd_export ;;
     capture) shift; cmd_capture "$@" ;;
     -h|--help|help) usage ;;

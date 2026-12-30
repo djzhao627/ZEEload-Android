@@ -240,7 +240,7 @@ public class CaptureActivity extends Activity {
                         if (!env) {
                             setDotColor(R.color.status_err);
                             tvCapStatus.setText("运行环境未就绪");
-                            tvCapHint.setText("找不到平板上的 chroot 引擎（mitmproxy / 抓包 addon），请确认 /data/local/zeeload 完整。");
+                            tvCapHint.setText("找不到平板上的 chroot 引擎（mitmproxy / 抓包 addon）。请回主页点标题栏「环境」检测并一键部署引擎。");
                         }
                         updateButtons();
                         schedulePoll(100);
@@ -421,7 +421,7 @@ public class CaptureActivity extends Activity {
             if (!rootOk) {
                 tvCapHint.setText("");
             } else if (!envOk) {
-                tvCapHint.setText("运行环境未就绪，无法开始抓包。");
+                tvCapHint.setText("运行环境未就绪：请回主页点标题栏「环境」检测并一键部署引擎。");
             } else {
                 tvCapHint.setText("点「开始抓包」，再让车机连上本平板热点并正常使用应用。抓包与侧载劫持互斥。");
             }

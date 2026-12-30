@@ -19,7 +19,7 @@ cp bin/zeeload build/assets/zeeload.sh
 "$BT/aapt2.exe" compile --dir app/res -o "$OUT/res.zip"
 "$BT/aapt2.exe" link -o "$OUT/base.apk" -I "$AJ" \
     --manifest app/AndroidManifest.xml "$OUT/res.zip" --java "$OUT/gen" \
-    --min-sdk-version 26 --target-sdk-version 34 --version-code 4 --version-name 1.3 --auto-add-overlay \
+    --min-sdk-version 26 --target-sdk-version 34 --version-code 5 --version-name 1.4 --auto-add-overlay \
     -A build/assets
 
 "$J21/javac" --release 8 -Xlint:-options -classpath "$AJ" -encoding UTF-8 -g \

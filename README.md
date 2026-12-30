@@ -4,9 +4,10 @@
 
 ## 下载
 
-- **App**：本仓库 [Releases](https://github.com/djzhao627/ZEEload-Android/releases) 提供 `zeeload-app.apk`（当前 v1.3，debug 签名，minSdk 26 / targetSdk 34）。
+- **App**：本仓库 [Releases](https://github.com/djzhao627/ZEEload-Android/releases) 提供 `zeeload-app.apk`（当前 v1.4，debug 签名，minSdk 26 / targetSdk 34）。
+- **引擎包**：Release [engine-1.4](https://github.com/djzhao627/ZEEload-Android/releases/tag/engine-1.4) 提供 `zeeload-engine-arm64.tar.gz`（约 76 MB，解压后约 260 MB：Ubuntu 24.04 chroot + Python 3.12 + mitmproxy 12.3.2 + addon + 主控脚本）。
 - **源码**：本仓库包含主控脚本 `bin/zeeload`、addon `addon/zeekr_log.py`（侧载注入）、`addon/capture_log.py`（抓包）与 App 源码 `app/`。
-- App 是图形前端，**不含** chroot 引擎；平板上需要先有 `/data/local/zeeload`（Ubuntu chroot + mitmproxy 12.3 + 依赖，见下方「平板上的实际部署」）。
+- **首次使用**：装好 App 后点标题栏「环境」→「在线下载并部署」（或把引擎包拷到平板后「从本地导入」），App 会用 root 把引擎解压到 `/data/local/zeeload` 并自动检测；前提是设备已 root 且为 arm64（见下方「环境检测与一键部署」）。
 
 ## 平板上的实际部署
 
@@ -43,6 +44,7 @@
 
 ## 用法（App，推荐：不需要 Termux）
 
+0. 首次使用：点标题栏「环境」，确认检测通过；若提示引擎缺失，点「在线下载并部署」或「从本地导入引擎包」。
 1. 在平板设置里打开「个人热点」，保持 Wi-Fi 连着能上网的路由器（Y700 支持 Wi-Fi 上网 + 热点并发：wlan0 上行、wlan1 热点）。
 2. 点桌面图标「极载 ZEEload」：
    - 点「选择 APK 文件」，在系统文件选择器里选目标 `.apk`（App 会复制到私有目录并显示大小、SHA-256）；
@@ -59,6 +61,21 @@
 8. 标题栏「使用说明」按钮：App 内置的分步指导（能做什么 / 准备 / 操作步骤 / 日志关键字 / 常见问题 / 怎么反馈日志）。
 
 App 卸载或杀掉不影响已启动的后台会话；重新打开 App 会读取 state 文件显示「劫持进行中」，仍可点停止。
+
+### 环境检测与一键部署（App 1.4+，标题栏「环境」）
+
+新设备 / 重装后不用手工拷 260 MB 的 chroot，在 App 里就能完成准备：
+
+- **入口**：主页标题栏「环境」→ 环境检测页。未部署引擎时主页状态会直接提示「运行环境未就绪：点标题栏「环境」检测并一键部署引擎」。
+- **检测项（12 项）**：root 权限（`su` 是否可用、uid=0）、CPU 架构（aarch64）、系统版本（≥ Android 8）、引擎文件（chroot 与 `mitmdump` 是否存在）、mitmproxy 版本（需 12.3+ 才支持 `--emudhra`）、两个 addon 是否就绪、iptables nat 表（能否做 443 透明重定向）、热点接口（未开启为 WARN，不影响检测）、上游网络、`/data` 剩余空间（部署需 ≥300 MB）、当前会话状态、引擎脚本版本。
+  每项给出 `OK / 警告 / 失败` 与原因，底部有「不合格时怎么办」的逐项处理指引；右上角「重新检测」。
+- **一键部署**（引擎文件失败时出现「部署引擎」卡片）：
+  - **在线下载并部署**：从 GitHub Releases（`engine-1.4`）下载 `zeeload-engine-arm64.tar.gz` 到 App 缓存（约 76 MB，显示进度），校验后 root 解压到 `/data/local/zeeload`，随后自动同步 APK 内置的 addon/脚本并重新检测；
+  - **从本地导入引擎包**：平板不能直连 GitHub 时，在电脑下载 `zeeload-engine-arm64.tar.gz` 拷到平板，用系统文件选择器选中即可，同样自动解压并部署；
+  - 部署要求设备已 root、arm64、`/data` 剩余 ≥300 MB；解压后缓存自动清理。
+- **命令行等价**：`zeeload envcheck`（有 FAIL 时退出码 1，便于脚本判断）。
+
+> 安全说明：引擎运行 chroot 时，`/dev` 不再 bind 真实 `/dev`，而是独立的 64 KB tmpfs + 只绑定 `null/zero/full/random/urandom/tty` 六个节点；会话停止时自动卸载 chroot 的 `proc/sys/dev`。即使对 `rootfs` 执行 `rm -rf` 也不会波及平板的 `/dev`。
 
 ### 出问题怎么反馈日志（App 1.1+）
 
@@ -114,6 +131,7 @@ zeeload start /sdcard/Download/xxx.apk        # 后台启动
 zeeload log -f                                # 跟随日志
 zeeload stop                                  # 停止并恢复网络
 zeeload status / diag                         # 状态 / 一键诊断
+zeeload envcheck                              # 环境检测（12 项，FAIL 时退出码 1）
 zeeload export                                # 收集诊断+日志打成 zip 到 /sdcard/zeeload/export/
 ```
 
@@ -140,6 +158,11 @@ zeeload export                                # 收集诊断+日志打成 zip �
   - 平板 `veth + netns` 模拟车机（`192.168.250.2`）走 `zeeload capture start` 全链路：HTTPS（eMudhra 解密）与 HTTP 80 均被抓到，`requests.jsonl` 含来源 IP、状态、耗时、正文；`capture pause/resume/stop` 正常；`capture export` 生成 zip，`capture.har` 通过 JSON 解析校验（3 条成功记录，正文可读）。
   - 互斥回归：抓包中执行 `zeeload start` 自动停抓包并成功起劫持；劫持中 `capture start` 明确报错；两者 `stop` 后无残留规则/进程。
   - App 1.3 在平板上：主页「抓包」入口 → 抓包页；开始/暂停/继续/停止、实时列表、筛选（ERR 命中 1 条）、请求详情（头+正文预览）、导出分享、历史记录、代理日志全部实测通过；测试数据已清理。
+- 环境检测与一键部署（1.4）：
+  - `zeeload envcheck` 正常环境输出「通过 11 项 · 警告 1 项 · 失败 0 项」（热点未开时 WARN）；删除 `/data/local/zeeload` 后输出「通过 9 · 警告 1 · 失败 1」（引擎文件缺失），退出码 1。
+  - 引擎包在平板上解压到全新目录后 `mitmdump --version` 可运行；随后由 App 的「从本地导入引擎包」完整部署：解压 → 自动同步脚本/addon → 重新检测全绿 → 抓包启停正常。
+  - App 1.4「在线下载并部署」实测：平板直连 GitHub 下载 76 MB 引擎包 → 自动解压到 `/data/local/zeeload`（257 MB）→ 环境页「环境就绪 · 通过 11 · 警告 1（热点未开）」。
+  - 全新引擎回归：`capture start`（wlan0 模拟）→ `rootfs/dev` 为 tmpfs（仅 null/zero/full/random/urandom/tty）且 `/dev` 仍 300 项；`capture stop` 后无残留挂载/规则；`start` 侧载劫持可正常起 18080，互斥提示正常，`stop` 后清理干净。
 
 ## App 构建
 
@@ -152,6 +175,12 @@ adb install -r zeeload-app.apk
 
 App 通过常驻 root shell 调 `/data/local/zeeload/bin/zeeload`，自身不包含引擎；引擎仍在 `/data/local/zeeload`。
 已验证：安装 → 选 APK → 读取校验 → 启动（规则/进程/日志实时显示）→ 状态提示随日志变化 → 停止（规则/端口清理、日志归档）全流程通过。
+
+1.4 版新增「环境」页与引擎一键部署（侧载 / 抓包流程不变）：
+- 引擎 `bin/zeeload` 新增 `envcheck` 子命令（12 项检测，输出 `[OK]/[WARN]/[FAIL]` 与小结，FAIL 退出码 1）；`cmd_start` / `cap_start` 的 chroot 挂载改为安全方式：`rootfs/dev` 用独立 tmpfs + 仅绑定 `null/zero/full/random/urandom/tty`，不再 bind 真实 `/dev`；会话停止时调用 `cleanup_mounts` 卸载 `proc/sys/dev`。
+- 新 `EngineEnv`（检测解析 / assets 释放 / 在线下载 / 本地导入 / root 解压部署 / 空间检查）与 `EnvActivity`（状态卡、部署卡、12 项清单、不合格处理指引、重新检测）；`AndroidManifest` 增加 `INTERNET` 权限与 `.EnvActivity`。
+- `MainActivity` 标题栏加「环境」；主页与抓包页在环境未就绪时提示并可直接跳到环境页。
+- 引擎包 `zeeload-engine-arm64.tar.gz`（76 MB）发布在 Release `engine-1.4`，App 内 `EngineEnv.ENGINE_URL` 指向该资源。
 
 1.3 版新增「抓包」页面（侧载流程保持不变）：
 - 引擎 `bin/zeeload` 新增 `capture start/stop/pause/resume/status/log/list/body/export`：独立端口 18081、独立 state（`run/capture.state`）、独立数据目录（`opt/zeeload/capture/<stamp>`）；热点 TCP/443+80 REDIRECT、UDP/443 REJECT；`export` 打包 `capture.har + capture.jsonl + bodies/ + ws.jsonl + meta/README` 到 `/sdcard/zeeload/capture-export/`。
@@ -176,6 +205,7 @@ App 通过常驻 root shell 调 `/data/local/zeeload/bin/zeeload`，自身不包
 - 真车安装已跑通（用户 2026-12-29 实测）：7.2.5 车机仍信任 eMudhra 链，劫持 → 假更新 → 替换下载 → 安装成功。
 - 换 APK 的修复（1.2）待真车复测；如仍装不上，点「导出日志」把 zip 发回来。
 - 抓包模式（1.3）已在平板用模拟客户端验证 HTTP/HTTPS/暂停/继续/导出/HAR；真实车机流量抓取待实测（车机连热点后在抓包页点开始即可）。
+- 环境页与一键部署（1.4）已在平板实测通过（在线下载 / 本地导入 / 全新引擎回归）；别的设备上首次使用前建议先过一遍「环境」页。
 - 这套东西只用于你自己的车；车机 OTA / 商店更新后需要重新验证。
 
 ## 致谢与来源
