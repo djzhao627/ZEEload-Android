@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
 
     private View dot;
     private TextView tvStatus, tvHint, tvDetail, tvApkName, tvApkInfo, tvLog;
-    private TextView btnPickApk, btnStart, btnStop, btnDiag, btnHelp, btnExport;
+    private TextView btnPickApk, btnStart, btnStop, btnDiag, btnHelp, btnExport, btnCapture;
     private EditText etPkg, etClient;
     private CheckBox cbOnly;
     private ScrollView logScroll;
@@ -138,6 +138,7 @@ public class MainActivity extends Activity {
         btnDiag = findViewById(R.id.btnDiag);
         btnHelp = findViewById(R.id.btnHelp);
         btnExport = findViewById(R.id.btnExport);
+        btnCapture = findViewById(R.id.btnCapture);
         etPkg = findViewById(R.id.etPkg);
         etClient = findViewById(R.id.etClient);
         cbOnly = findViewById(R.id.cbOnlyZeekr);
@@ -178,6 +179,11 @@ public class MainActivity extends Activity {
         });
         btnExport.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doExport(); }
+        });
+        btnCapture.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, CaptureActivity.class));
+            }
         });
 
         updateButtons();
@@ -719,6 +725,18 @@ public class MainActivity extends Activity {
                         + "· 换了 APK 装不上 / 装的还是旧包：运行中换 APK 会自动重启劫持；等状态重新变绿后，"
                         + "务必在车机上重新进入详情页刷新一次再点更新（旧详情页里还是旧哈希）。\n"
                         + "· 安装失败或卡在下载：可能 APK 不是合法安装包或与车机不匹配；点「导出日志」发给我看。");
+
+        addHelpCard(box, "抓包模式（标题栏「抓包」）",
+                "点右上角「抓包」进入独立抓包页：记录车机所有请求与响应（HTTPS 全量解密 + HTTP 80），不修改任何流量。\n"
+                        + "· 与侧载劫持互斥：两者不能同时运行。抓包进行中回本页点「启动劫持」会自动停掉抓包；"
+                        + "劫持进行中开始抓包会提示先停止。\n"
+                        + "· 抓包页操作：开始抓包 / 暂停 / 继续 / 停止；列表实时刷新，点任意一条看请求头、响应头与正文预览；"
+                        + "可按域名 / 路径 / 方法 / 状态码筛选（空格隔开多个关键词）。\n"
+                        + "· 导出：点「导出抓包」生成 zip（含 capture.har、capture.jsonl、bodies/、ws.jsonl），"
+                        + "保存在 /sdcard/zeeload/capture-export/，弹窗可直接分享；HAR 可拖进电脑 Chrome DevTools 查看。\n"
+                        + "· 抓不到的情况：UDP/QUIC 与证书固定（pinning）的 App、非 443/80 端口的流量；"
+                        + "单个正文最多保存 2MB（超出截断，记录里标 truncated）。\n"
+                        + "· 抓包数据可能包含登录令牌、Cookie、个人信息，分享前请确认对象。");
 
         addHelpCard(box, "出问题怎么把日志给 buddy",
                 "1. 点「导出日志」（运行日志标题栏，或本弹窗左下角）。\n"

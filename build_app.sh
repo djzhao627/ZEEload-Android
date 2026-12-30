@@ -9,15 +9,17 @@ OUT=build/out
 J21="/c/Program Files/Java/jdk-21/bin"
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
-# 把 addon 打进 APK 的 assets：App 每次启动劫持前会同步到平板 chroot（装新 APK 即自动升级 addon）
+# 把 addon 与引擎脚本打进 APK 的 assets：App 启动前会按 sha 比对同步到平板 chroot（装新 APK 即自动升级）
 rm -rf build/assets
 mkdir -p build/assets
 cp addon/zeekr_log.py build/assets/zeekr_log.py
+cp addon/capture_log.py build/assets/capture_log.py
+cp bin/zeeload build/assets/zeeload.sh
 
 "$BT/aapt2.exe" compile --dir app/res -o "$OUT/res.zip"
 "$BT/aapt2.exe" link -o "$OUT/base.apk" -I "$AJ" \
     --manifest app/AndroidManifest.xml "$OUT/res.zip" --java "$OUT/gen" \
-    --min-sdk-version 26 --target-sdk-version 34 --version-code 3 --version-name 1.2 --auto-add-overlay \
+    --min-sdk-version 26 --target-sdk-version 34 --version-code 4 --version-name 1.3 --auto-add-overlay \
     -A build/assets
 
 "$J21/javac" --release 8 -Xlint:-options -classpath "$AJ" -encoding UTF-8 -g \

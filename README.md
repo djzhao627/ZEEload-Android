@@ -4,8 +4,8 @@
 
 ## 下载
 
-- **App**：本仓库 [Releases](https://github.com/djzhao627/ZEEload-Android/releases) 提供 `zeeload-app.apk`（当前 v1.2，debug 签名，minSdk 26 / targetSdk 34）。
-- **源码**：本仓库包含主控脚本 `bin/zeeload`、addon `addon/zeekr_log.py` 与 App 源码 `app/`。
+- **App**：本仓库 [Releases](https://github.com/djzhao627/ZEEload-Android/releases) 提供 `zeeload-app.apk`（当前 v1.3，debug 签名，minSdk 26 / targetSdk 34）。
+- **源码**：本仓库包含主控脚本 `bin/zeeload`、addon `addon/zeekr_log.py`（侧载注入）、`addon/capture_log.py`（抓包）与 App 源码 `app/`。
 - App 是图形前端，**不含** chroot 引擎；平板上需要先有 `/data/local/zeeload`（Ubuntu chroot + mitmproxy 12.3 + 依赖，见下方「平板上的实际部署」）。
 
 ## 平板上的实际部署
@@ -15,12 +15,15 @@
 | `/data/local/zeeload/rootfs` | Ubuntu 24.04 arm64（chroot，glibc 2.39），已装 Python 3.12.3 |
 | `…/rootfs/opt/zeeload/venv` | mitmproxy **12.3.2**（`--emudhra` 从 12.3 起提供）+ mitmproxy-rs 0.12.16（aarch64） |
 | `…/rootfs/opt/zeeload/addon/zeekr_log.py` | 上游 addon + 本地补丁（注入 / 替换 / 记录；1.2 加会话版本号递增与文件缓存 mtime 校验） |
+| `…/rootfs/opt/zeeload/addon/capture_log.py` | 抓包 addon（记录全部请求/响应到 `requests.jsonl` + `bodies/`，支持暂停与 WebSocket） |
 | `…/rootfs/opt/zeeload/mitm-config` | mitmproxy confdir |
-| `…/rootfs/opt/zeeload/out/<时间戳>/` | 每次会话的 `mitm.log`、`requests.jsonl`、`downloads/` |
+| `…/rootfs/opt/zeeload/out/<时间戳>/` | 每次侧载会话的 `mitm.log`、`requests.jsonl`、`downloads/` |
+| `…/rootfs/opt/zeeload/capture/<时间戳>/` | 每次抓包会话的 `requests.jsonl`、`bodies/`、`ws.jsonl`、`mitm.log`（停止后保留，供查看/导出） |
+| `/sdcard/zeeload/capture-export/` | App「导出抓包」生成的 zip（含 `capture.har`） |
 | `/data/local/zeeload/bin/zeeload` | 主控脚本（root）：检测热点接口、起 mitmproxy、加/删 iptables、归档日志 |
 | `/sdcard/zeeload/logs/<时间戳>/` | 每次 `stop` 后归档的日志副本（Termux 可直接读） |
 | `$PREFIX/bin/zeeload`（Termux） | 可选入口包装：`exec su -c "/data/local/zeeload/bin/zeeload …"`（现在不需要 Termux，用 App 即可） |
-| `com.zeeload.app`（平板桌面「极载 ZEEload」） | 图形前端 App：选 APK、启动/停止、看状态与实时日志；通过常驻 root shell 驱动上面这套脚本 |
+| `com.zeeload.app`（平板桌面「极载 ZEEload」） | 图形前端 App：侧载主页（选 APK、启动/停止、实时日志、使用说明、导出日志）+ 独立「抓包」页；通过常驻 root shell 驱动上面这套脚本 |
 
 > **Magisk 注意**：这台平板启用了 Magisk Delta 的 **SuList 白名单模式**，不在名单里的应用既不会弹授权框、也看不到 `su`。
 > 已经把 `com.zeeload.app` 加进 SuList（并写入 `policies` uid 10248 = 允许），所以 App 拿到 root 不需要弹窗。
@@ -68,6 +71,42 @@ App 卸载或杀掉不影响已启动的后台会话；重新打开 App 会读�
   也可在 文件管理 → 内部存储 → zeeload → export 里手动取。
 - 把 zip 发回给 buddy（WorkBuddy 对话里直接上传），并说明车机型号/系统版本、卡在哪一步、日志最后几行。
 
+### 抓包模式（App 1.3+，标题栏「抓包」）
+
+独立于侧载劫持的「抓包模式」：不修改任何流量，只记录经过热点代理的全部 HTTP(S) 请求与响应。
+
+- **入口**：主页标题栏「抓包」→ 抓包页。
+- **操作**：`开始抓包` / `暂停`（记录暂停，但代理与网络不中断，车机无感）/ `继续` / `停止`；
+  下方列表实时刷新，点任意一条打开**请求详情**（URL、状态、耗时、来源 IP、请求头/响应头、请求体与响应体文本预览，可复制）；
+  筛选框支持 `域名 / 路径 / 方法 / 状态码`，空格分隔多个关键词为「同时满足」。
+- **抓什么**：热点内设备的 TCP 443（HTTPS，`--emudhra` 全量解密所有域名）与 TCP 80（明文 HTTP，可在页面取消勾选）；
+  每条记录保存请求/响应头、状态、耗时、客户端 IP，以及请求/响应正文（每个最多 2MB，超出截断并标 `truncated`）；
+  另记录 WebSocket 消息到 `ws.jsonl`（文本保留前 2KB 预览）。
+- **抓不到什么**：UDP/QUIC（抓包模式默认 REJECT UDP/443，逼 App 回退 TCP；`--keep-quic` 可关）、
+  证书固定（pinning）的 App（日志会显示 TLS handshake failed）、非 443/80 端口的 TCP、DNS 查询本身；
+  只记录经过该热点的流量，车机切走流量（自带 4G 等）抓不到。
+- **存储**：实时写入 `/data/local/zeeload/rootfs/opt/zeeload/capture/<时间戳>/`（`requests.jsonl` + `bodies/`）；
+  停止后保留，页面会显示上次会话并可从历史记录再次导出。
+- **导出**：`导出抓包（zip / HAR）` 或历史记录里点一项，生成 `/sdcard/zeeload/capture-export/zeeload-capture-<时间戳>.zip`，
+  内含 `capture.har`（标准 HAR 1.2，可拖进电脑 Chrome DevTools → Network 导入）、`capture.jsonl`、`bodies/`、`ws.jsonl`、
+  `meta.txt`、`README.txt`、引擎脚本快照；弹窗可直接「分享」。
+- **互斥**：抓包与侧载劫持都要接管热点 443，不能同时运行——抓包进行中回主页点「启动劫持」会自动停掉抓包；
+  劫持进行中在抓包页点「开始抓包」会提示先停止并恢复。
+- **隐私**：抓包数据可能包含登录令牌、Cookie、个人信息，分享前请确认对象并自行脱敏。
+
+命令行等价用法：
+
+```bash
+zeeload capture start [--client 192.168.198.177] [--no-http] [--body-limit 2048]  # 开始抓包
+zeeload capture pause / resume                     # 暂停 / 继续记录
+zeeload capture status                             # 状态、规则、已抓条数与大小
+zeeload capture log 80                             # 抓包代理日志（mitmproxy 输出）
+zeeload capture list                               # 历史抓包会话
+zeeload capture body <stamp> bodies/000001-response.bin 4096   # 读取正文（base64，App 详情页用）
+zeeload capture export [stamp]                     # 导出 zip（含 HAR）
+zeeload capture stop                               # 停止并恢复网络（数据保留）
+```
+
 ### 备用：命令行 / Termux（可选）
 
 ```bash
@@ -96,6 +135,11 @@ zeeload export                                # 收集诊断+日志打成 zip �
   - 上游经 wlan0 → 路由器（DNS 返回 fake-IP，透明代理解析 SNI）成功访问 `https://snc-api-gw.zeekrlife.com/`，拿到真实 API Gateway 的 404 JSON；
   - 不信任证书的客户端（curl）如实报 `unknown ca`，说明链是 eMudhra 签发而非自签。
 - 真实热点接口 `wlan1 (192.168.198.49)`、上游 `wlan0 (192.168.31.171)` 上做过加规则 / 启停 / 清理回归，`stop` 后 `PREROUTING`、`FORWARD`、进程全部恢复原状。
+- 抓包模式（1.3）：
+  - addon 本地源站实测：UTF-8/gzip 小响应正确存解码后正文；chunked 响应完整保存；3MB 响应流式截断到 2MB 并标 `truncated`；gzip 压缩的 2.8MB 响应保存解压后前 2MB；`PAUSED` 文件存在时流量正常 200 但不再记录，移除后恢复记录。
+  - 平板 `veth + netns` 模拟车机（`192.168.250.2`）走 `zeeload capture start` 全链路：HTTPS（eMudhra 解密）与 HTTP 80 均被抓到，`requests.jsonl` 含来源 IP、状态、耗时、正文；`capture pause/resume/stop` 正常；`capture export` 生成 zip，`capture.har` 通过 JSON 解析校验（3 条成功记录，正文可读）。
+  - 互斥回归：抓包中执行 `zeeload start` 自动停抓包并成功起劫持；劫持中 `capture start` 明确报错；两者 `stop` 后无残留规则/进程。
+  - App 1.3 在平板上：主页「抓包」入口 → 抓包页；开始/暂停/继续/停止、实时列表、筛选（ERR 命中 1 条）、请求详情（头+正文预览）、导出分享、历史记录、代理日志全部实测通过；测试数据已清理。
 
 ## App 构建
 
@@ -108,6 +152,13 @@ adb install -r zeeload-app.apk
 
 App 通过常驻 root shell 调 `/data/local/zeeload/bin/zeeload`，自身不包含引擎；引擎仍在 `/data/local/zeeload`。
 已验证：安装 → 选 APK → 读取校验 → 启动（规则/进程/日志实时显示）→ 状态提示随日志变化 → 停止（规则/端口清理、日志归档）全流程通过。
+
+1.3 版新增「抓包」页面（侧载流程保持不变）：
+- 引擎 `bin/zeeload` 新增 `capture start/stop/pause/resume/status/log/list/body/export`：独立端口 18081、独立 state（`run/capture.state`）、独立数据目录（`opt/zeeload/capture/<stamp>`）；热点 TCP/443+80 REDIRECT、UDP/443 REJECT；`export` 打包 `capture.har + capture.jsonl + bodies/ + ws.jsonl + meta/README` 到 `/sdcard/zeeload/capture-export/`。
+- 新 addon `addon/capture_log.py`（不改 `zeekr_log.py`）：记录全部 HTTP(S) 请求/响应头与正文（每正文上限 2MB，大响应/未知长度响应流式截取前缀；小响应读解码后内容）、错误请求（`error` 字段）、WebSocket 消息；`PAUSED` 文件控制暂停记录（代理不停）。
+- App：主页标题栏加「抓包」→ 新 `CaptureActivity`：状态/开始/暂停继续/停止、车机 IP/HTTP 开关、实时列表（每 1.2s 增量 tail requests.jsonl）、客户端筛选、详情弹窗（正文经 `capture body` base64 读取，二进制提示）、导出并分享（`LogProvider` 增加 `capture.zip` 路径与真实文件名）、历史会话、代理日志。
+- 升级方式：`capture_log.py` 与 `bin/zeeload` 也打进 APK assets，抓包页启动时会按 sha 比对自动同步到平板，装上新 APK 即可，不需要手工拷贝。
+- 兼容：现有侧载 `start/stop/status/log/diag/export` 与 `zeekr_log.py` 均未改动逻辑；仅劫持 `start` 增加「若抓包会话在运行则先停掉」的互斥处理。
 
 1.2 版修复「启动劫持后再换 APK 装不上」：
 - App：运行中换 APK 后自动 `stop` 旧会话并用新 APK 重新 `start`（旧会话的哈希/版本号/APK 副本都是启动时写死的，不重启不会生效）；使用说明里补充换 APK 与刷新详情页提示。
@@ -124,6 +175,7 @@ App 通过常驻 root shell 调 `/data/local/zeeload/bin/zeeload`，自身不包
 
 - 真车安装已跑通（用户 2026-12-29 实测）：7.2.5 车机仍信任 eMudhra 链，劫持 → 假更新 → 替换下载 → 安装成功。
 - 换 APK 的修复（1.2）待真车复测；如仍装不上，点「导出日志」把 zip 发回来。
+- 抓包模式（1.3）已在平板用模拟客户端验证 HTTP/HTTPS/暂停/继续/导出/HAR；真实车机流量抓取待实测（车机连热点后在抓包页点开始即可）。
 - 这套东西只用于你自己的车；车机 OTA / 商店更新后需要重新验证。
 
 ## 致谢与来源

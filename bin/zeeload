@@ -8,6 +8,7 @@
 #   zeeload run   /sdcard/app.apk ...     # 前台模式，Ctrl-C 自动停止并恢复
 #   zeeload stop                          # 卸载规则、停 mitmproxy、归档日志
 #   zeeload status | log [-f] | diag | export
+#   zeeload capture start|stop|pause|resume|status|log|list|body|export   # 抓包模式（与劫持互斥）
 #
 # 环境变量：ZEEKLOAD_IFACE 可强制指定热点接口
 
@@ -22,6 +23,14 @@ MITM_PID_FILE_NAME=mitmdump.pid
 APK_IN_CHROOT=/opt/zeeload/apk/current.apk
 PORT_DEFAULT=18080
 LOG_MIRROR=/sdcard/zeeload/logs
+# ---- 抓包模式 ----
+CAP_STATE=$RUN/capture.state
+CAP_LAST=$RUN/capture.last
+CAP_ROOT=$ROOTFS/opt/zeeload/capture
+CAP_OUT_REL=/opt/zeeload/capture
+CAP_ADDON=/opt/zeeload/addon/capture_log.py
+CAP_PORT_DEFAULT=18081
+CAP_EXPORT_DIR=/sdcard/zeeload/capture-export
 
 say() { printf '%s\n' "$*"; }
 warn() { printf '警告：%s\n' "$*" >&2; }
@@ -192,6 +201,12 @@ cmd_start() {
 
     ensure_env
     case "$port" in ''|*[!0-9]*) die "--port 必须是数字";; esac
+
+    # 抓包会话和劫持会话互斥（都要接管热点 443），启动劫持前先停掉抓包
+    if [ -f "$CAP_STATE" ]; then
+        say "[..] 检测到抓包会话在运行，先停止抓包"
+        cap_stop_session 1
+    fi
 
     # 上一轮还在跑就先停掉
     if [ -f "$STATE" ]; then
@@ -503,6 +518,603 @@ PY
     say "     把这个文件发给 buddy（在 WorkBuddy 对话里直接上传），并说明卡在哪一步。"
 }
 
+# ---------- 抓包模式（capture） ----------
+# 独立于劫持会话：独立端口(18081)、独立 state/数据目录/日志，与劫持互斥。
+# 所有热点设备的 TCP/443(及 80) 透明转发到 mitmproxy（--emudhra 全量解密），
+# capture_log.py 记录全部请求/响应到 requests.jsonl + bodies/。
+
+cap_rule_nat() {
+    # $1=iptables flag(-I/-C/-D) $2=iface $3=dport $4=port $5=client(可空)
+    if [ -n "${5:-}" ]; then
+        iptables -t nat "$1" PREROUTING -i "$2" -s "$5" -p tcp --dport "$3" -j REDIRECT --to-ports "$4"
+    else
+        iptables -t nat "$1" PREROUTING -i "$2" -p tcp --dport "$3" -j REDIRECT --to-ports "$4"
+    fi
+}
+
+cap_add_rules() {
+    # $1=iface $2=port $3=client(可空) $4=http(1=也抓 80)
+    local ifc=$1 port=$2 client=${3:-} http=${4:-1} dport
+    for dport in 443 80; do
+        [ "$dport" = 80 ] && [ "$http" != 1 ] && continue
+        if ! cap_rule_nat -C "$ifc" "$dport" "$port" "$client" 2>/dev/null; then
+            cap_rule_nat -I "$ifc" "$dport" "$port" "$client" || return 1
+        fi
+    done
+    if [ "${CAP_KEEP_QUIC:-0}" = "0" ]; then
+        if ! rule_quic -C "$ifc" "$client" 2>/dev/null; then
+            rule_quic -I "$ifc" "$client" || return 1
+        fi
+    fi
+    return 0
+}
+
+cap_del_rules() {
+    # $1=iface $2=port $3=client(可空)
+    local ifc=$1 port=$2 client=${3:-} dport i
+    [ -n "$ifc" ] || return 0
+    for dport in 443 80; do
+        i=0
+        while [ $i -lt 8 ]; do
+            if cap_rule_nat -D "$ifc" "$dport" "$port" "$client" 2>/dev/null; then :; else break; fi
+            i=$((i + 1))
+        done
+    done
+    i=0
+    while [ $i -lt 8 ]; do
+        if rule_quic -D "$ifc" "$client" 2>/dev/null; then :; else break; fi
+        i=$((i + 1))
+    done
+}
+
+cap_count() {
+    local n
+    n=$(wc -l < "$1/requests.jsonl" 2>/dev/null | tr -d ' \r')
+    printf '%s' "${n:-0}"
+}
+
+cap_size() {
+    du -sh "$1" 2>/dev/null | awk '{print $1}'
+}
+
+cap_stop_session() {
+    local quiet=${1:-0} ap_if port stamp pid client out_host src=0
+    ensure_env
+    if [ -f "$CAP_STATE" ]; then
+        . "$CAP_STATE"
+        src=1
+    fi
+    if [ -n "${AP_IF:-}" ] && [ -n "${PORT:-}" ]; then
+        cap_del_rules "$AP_IF" "${PORT:-}" "${CLIENT:-}" || true
+        [ "$quiet" = 1 ] || say "[ok] 已卸载抓包转发规则（$AP_IF:443/80 -> :${PORT:-}）"
+    fi
+    if [ -z "${STAMP:-}" ]; then
+        STAMP=$(ls -1 "$CAP_ROOT" 2>/dev/null | tail -n 1)
+    fi
+    pid=""
+    if [ -n "${STAMP:-}" ] && [ -f "$CAP_ROOT/$STAMP/mitmdump.pid" ]; then
+        pid=$(cat "$CAP_ROOT/$STAMP/mitmdump.pid" 2>/dev/null)
+    fi
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null
+        sleep 1
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    fi
+    if [ "$src" = 0 ]; then
+        pkill -f "/opt/zeeload/addon/capture_log.py" 2>/dev/null
+    fi
+    if [ -n "${STAMP:-}" ] && [ -d "$CAP_ROOT/$STAMP" ]; then
+        rm -f "$CAP_ROOT/$STAMP/PAUSED" 2>/dev/null
+        printf 'STAMP=%s\nOUT_HOST=%s\n' "$STAMP" "$CAP_ROOT/$STAMP" > "$CAP_LAST"
+        [ "$quiet" = 1 ] || say "[ok] 本次抓包数据：$CAP_ROOT/$STAMP（$(cap_count "$CAP_ROOT/$STAMP") 条，$(cap_size "$CAP_ROOT/$STAMP")）"
+    fi
+    rm -f "$CAP_STATE"
+    [ "$quiet" = 1 ] || say "[ok] 已停止抓包代理，网络恢复正常"
+}
+
+cap_start() {
+    local port=$CAP_PORT_DEFAULT iface_opt="" client="" http=1 keep_quic=0 limit_kb=2048
+    local ap_if ap_ip stamp out_rel out_host state_tmp limit_bytes i ok w
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --port) [ $# -ge 2 ] || die "--port 需要端口号"; port=$2; shift 2 ;;
+            --iface) [ $# -ge 2 ] || die "--iface 需要网卡名"; iface_opt=$2; shift 2 ;;
+            --client) [ $# -ge 2 ] || die "--client 需要车机 IP"; client=$2; shift 2 ;;
+            --http) http=1; shift ;;
+            --no-http) http=0; shift ;;
+            --keep-quic) keep_quic=1; shift ;;
+            --body-limit) [ $# -ge 2 ] || die "--body-limit 需要整数（KB）"; limit_kb=$2; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            -*) die "未知参数：$1" ;;
+            *) die "多余的参数：$1" ;;
+        esac
+    done
+    ensure_env
+    [ -f "$ROOTFS$CAP_ADDON" ] || die "缺少抓包 addon：$CAP_ADDON（请升级 App 或在抓包页自动同步）"
+    case "$port" in ''|*[!0-9]*) die "--port 必须是数字";; esac
+    case "$limit_kb" in ''|*[!0-9]*) die "--body-limit 必须是整数（KB）";; esac
+    if [ -f "$STATE" ]; then
+        die "侧载劫持会话正在运行，请先在主页点「停止并恢复」，再开始抓包（两种会话不能同时运行）"
+    fi
+    if [ -f "$CAP_STATE" ]; then
+        say "[..] 发现上一次抓包会话仍在运行，先停止并清理"
+        cap_stop_session 1
+    fi
+
+    AP_IF_OPT=$iface_opt
+    ap_if=$(detect_ap_if) || die "找不到正在开启的热点接口。请先在系统设置里打开「个人热点」，或用 --iface 指定（如 --iface wlan1）"
+    ap_ip=$(iface_ip4 "$ap_if")
+    [ -n "$ap_ip" ] || die "热点接口 $ap_if 没有 IPv4 地址，热点可能没开好"
+    if [ -n "$client" ]; then
+        case "$client" in *.*.*.*) : ;; *) die "--client 需要 IPv4 地址";; esac
+    fi
+
+    say "== 环境预检 =="
+    say "热点接口：$ap_if ($ap_ip)   上游：$(upstream_desc)"
+    chroot_run /opt/zeeload/venv/bin/mitmdump --version 2>/dev/null | sed -n '1p' | sed 's/^/ /'
+    if port_listening "$port"; then
+        w=0
+        while port_listening "$port" && [ $w -lt 6 ]; do
+            sleep 0.4
+            w=$((w + 1))
+        done
+    fi
+    if port_listening "$port"; then
+        die "端口 $port 已被占用（可换 --port）"
+    fi
+
+    stamp=$(date +%Y%m%d-%H%M%S)
+    out_rel=$CAP_OUT_REL/$stamp
+    out_host=$CAP_ROOT/$stamp
+    mkdir -p "$out_host" "$ROOTFS/opt/zeeload/mitm-config"
+    limit_bytes=$((limit_kb * 1024))
+
+    say "== 抓包会话 =="
+    say "  数据目录：$out_host"
+    say "  解密范围：全部 HTTPS 域名（--emudhra 现场签证书）"
+    say "  转发规则：$ap_if 上 TCP/443$([ "$http" = 1 ] && printf '/80') -> 本机 :$port${client:+（仅来源 $client）}"
+    say "  正文上限：${limit_kb} KB/个"
+    set -- /opt/zeeload/venv/bin/mitmdump \
+        --mode transparent \
+        --emudhra \
+        --listen-host 0.0.0.0 \
+        --listen-port "$port" \
+        --set "confdir=/opt/zeeload/mitm-config" \
+        --set connection_strategy=lazy \
+        --set block_global=false \
+        -s "$CAP_ADDON" \
+        --set "capture_out=$out_rel" \
+        --set "capture_body_limit=$limit_bytes" \
+        --set "capture_pause_file=$out_rel/PAUSED"
+    say "[..] 启动 mitmproxy（透明模式 + --emudhra + 抓包 addon）"
+    setsid nohup chroot "$ROOTFS" /usr/bin/env -i \
+        HOME=/root \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+        PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 \
+        /bin/bash -c 'echo $$ > '"$out_rel"'/mitmdump.pid; exec "$@"' _ "$@" \
+        >> "$out_host/mitm.log" 2>&1 < /dev/null &
+
+    i=0
+    ok=0
+    while [ $i -lt 25 ]; do
+        if [ -f "$out_host/mitmdump.pid" ] && port_listening "$port"; then ok=1; break; fi
+        sleep 0.4
+        i=$((i + 1))
+    done
+    if [ "$ok" != 1 ]; then
+        say "抓包代理启动失败，日志如下："
+        tail -n 25 "$out_host/mitm.log" 2>/dev/null
+        rm -f "$CAP_STATE"
+        exit 1
+    fi
+    say "[ok] 抓包代理已监听 0.0.0.0:$port（PID $(cat "$out_host/mitmdump.pid" 2>/dev/null)）"
+
+    CAP_KEEP_QUIC=$keep_quic
+    if ! cap_add_rules "$ap_if" "$port" "$client" "$http"; then
+        warn "添加 iptables 规则失败，回滚"
+        cap_del_rules "$ap_if" "$port" "$client"
+        cap_stop_session 1
+        die "无法添加 iptables 规则（设备可能没有 nat 表权限？）"
+    fi
+    state_tmp=$CAP_STATE.tmp
+    {
+        printf 'AP_IF=%s\n' "$ap_if"
+        printf 'AP_IP=%s\n' "$ap_ip"
+        printf 'PORT=%s\n' "$port"
+        printf 'STAMP=%s\n' "$stamp"
+        printf 'CLIENT=%s\n' "$client"
+        printf 'OUT_HOST=%s\n' "$out_host"
+        printf 'CAP_HTTP=%s\n' "$http"
+        printf 'KEEP_QUIC=%s\n' "$keep_quic"
+        printf 'BODY_LIMIT_KB=%s\n' "$limit_kb"
+    } > "$state_tmp"
+    mv "$state_tmp" "$CAP_STATE"
+
+    say "[ok] 已加抓包转发规则：$ap_if 上 TCP/443$([ "$http" = 1 ] && printf '/80') -> 本机 :$port${client:+（仅来源 $client）}"
+    [ "$keep_quic" = 0 ] && say "[ok] 已丢弃/拒绝热点侧 UDP/443（QUIC），让流量回退到可抓的 TCP"
+    say ""
+    say "== 接下来 =="
+    say "  1) 车机连上本平板热点（$ap_if / $ap_ip）"
+    say "  2) 正常使用车机上的应用，请求会自动记录"
+    say "  3) 在 App 抓包页查看请求/响应详情，或暂停、停止、导出带 HAR 的 zip"
+    say ""
+    say "暂停：zeeload capture pause    继续：zeeload capture resume    停止：zeeload capture stop"
+    say "数据目录：$out_host"
+}
+
+cap_pause() {
+    local on=${1:-1}
+    ensure_env
+    [ -f "$CAP_STATE" ] || die "当前没有运行中的抓包会话"
+    . "$CAP_STATE"
+    if [ "$on" = 1 ]; then
+        : > "$OUT_HOST/PAUSED"
+        say "[ok] 抓包已暂停（流量继续走代理，只是不再记录）"
+    else
+        rm -f "$OUT_HOST/PAUSED"
+        say "[ok] 抓包已继续"
+    fi
+}
+
+cap_status() {
+    ensure_env
+    if [ -f "$CAP_STATE" ]; then
+        . "$CAP_STATE"
+        local paused=0 pid
+        [ -f "$OUT_HOST/PAUSED" ] && paused=1
+        if [ "$paused" = 1 ]; then
+            say "抓包会话：已暂停  stamp=$STAMP  iface=$AP_IF($AP_IP)  port=$PORT  client=${CLIENT:-全部}"
+        else
+            say "抓包会话：运行中  stamp=$STAMP  iface=$AP_IF($AP_IP)  port=$PORT  client=${CLIENT:-全部}"
+        fi
+        pid=$(cat "$OUT_HOST/mitmdump.pid" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            say "抓包代理：运行中 PID=$pid"
+        else
+            say "抓包代理：进程不在（可能已退出）"
+        fi
+        port_listening "$PORT" && say "端口 $PORT：监听中" || say "端口 $PORT：未监听"
+        say "转发规则："
+        iptables -t nat -S PREROUTING 2>/dev/null | grep -E "REDIRECT.*--to-ports $PORT( |$)" | sed 's/^/  /'
+        iptables -S FORWARD 2>/dev/null | grep -E "udp.*dport 443.*REJECT" | sed 's/^/  /'
+        say "已抓取：$(cap_count "$OUT_HOST") 条  数据大小：$(cap_size "$OUT_HOST")"
+        say "数据目录：$OUT_HOST"
+        say "日志：$OUT_HOST/mitm.log"
+    else
+        say "抓包会话：未运行"
+        if [ -f "$CAP_LAST" ]; then
+            . "$CAP_LAST"
+            say "上次会话：stamp=$STAMP  已抓取：$(cap_count "$OUT_HOST") 条  数据大小：$(cap_size "$OUT_HOST")"
+            say "数据目录：$OUT_HOST"
+        fi
+    fi
+    say "热点接口：$(detect_ap_if 2>/dev/null || echo 未检测到)   上游：$(upstream_desc)"
+    if [ -f "$STATE" ]; then say "提示：侧载劫持会话正在运行中"; fi
+}
+
+cap_log() {
+    ensure_env
+    local f
+    if [ -f "$CAP_STATE" ]; then
+        . "$CAP_STATE"; f="$OUT_HOST/mitm.log"
+    elif [ -f "$CAP_LAST" ]; then
+        . "$CAP_LAST"; f="$OUT_HOST/mitm.log"
+    else
+        die "还没有抓包会话"
+    fi
+    [ -f "$f" ] || die "找不到日志：$f"
+    if [ "${1:-}" = "-f" ]; then
+        tail -n 30 -f "$f"
+    else
+        tail -n "${1:-60}" "$f"
+    fi
+}
+
+cap_list() {
+    ensure_env
+    local d stamp n sz status curstamp="" laststamp=""
+    [ -f "$CAP_STATE" ] && { . "$CAP_STATE"; curstamp=$STAMP; }
+    [ -f "$CAP_LAST" ] && { . "$CAP_LAST"; laststamp=$STAMP; }
+    if [ -z "$curstamp" ] && [ -z "$laststamp" ] && [ ! -d "$CAP_ROOT" ]; then
+        say "（还没有抓包记录）"
+        return 0
+    fi
+    for d in $(ls -1dt "$CAP_ROOT"/*/ 2>/dev/null | head -n 30); do
+        [ -d "$d" ] || continue
+        stamp=$(basename "$d")
+        n=$(cap_count "${d%/}")
+        sz=$(cap_size "${d%/}"); [ -n "$sz" ] || sz="?"
+        if [ "$stamp" = "$curstamp" ]; then
+            if [ -f "$d/PAUSED" ]; then status="已暂停"; else status="抓包中"; fi
+        else
+            status="已完成"
+        fi
+        printf '%s\t%s 条\t%s\t%s\n' "$stamp" "$n" "$sz" "$status"
+    done
+}
+
+cap_body() {
+    ensure_env
+    local stamp=${1:-} rel=${2:-} limit=${3:-16384}
+    [ -n "$stamp" ] && [ -n "$rel" ] || die "用法：zeeload capture body <stamp> <bodies/xxx> [字节数]"
+    case "$rel" in bodies/*) : ;; *) die "只允许读取 bodies/ 下的文件";; esac
+    case "$rel" in *..*) die "非法路径";; esac
+    case "$stamp" in ''|*[!0-9-]*) die "stamp 非法";; esac
+    case "$limit" in ''|*[!0-9]*) die "字节数必须是数字";; esac
+    [ -f "$CAP_ROOT/$stamp/$rel" ] || die "找不到正文文件：$rel"
+    chroot_run /usr/bin/python3 -c 'import base64,sys; d=open(sys.argv[1],"rb").read(int(sys.argv[2])); sys.stdout.write(base64.b64encode(d).decode())' \
+        "/opt/zeeload/capture/$stamp/$rel" "$limit"
+    say ""
+}
+
+cap_export() {
+    ensure_env
+    local want=${1:-} stamp="" outdir="$CAP_EXPORT_DIR" out_zip zipname stage stage_rel zip_host zip_rel py_har py_har_rel py_zip py_zip_rel hostdir flows n_bodies har_n sz
+    if [ -n "$want" ]; then
+        stamp=$want
+    elif [ -f "$CAP_STATE" ]; then
+        . "$CAP_STATE"; stamp=$STAMP
+    elif [ -f "$CAP_LAST" ]; then
+        . "$CAP_LAST"; stamp=$STAMP
+    fi
+    [ -n "$stamp" ] || die "还没有可导出的抓包数据（先开始一次抓包）"
+    case "$stamp" in ''|*[!0-9-]*) die "stamp 非法：$stamp";; esac
+    hostdir="$CAP_ROOT/$stamp"
+    [ -d "$hostdir" ] || die "找不到抓包会话：$stamp"
+
+    zipname="zeeload-capture-$stamp.zip"
+    out_zip="$outdir/$zipname"
+    stage="$ROOTFS/tmp/zl-cap-$stamp-$$"
+    stage_rel="/tmp/zl-cap-$stamp-$$"
+    zip_host="$ROOTFS/tmp/$zipname.$$"
+    zip_rel="/tmp/$zipname.$$"
+    py_har="$ROOTFS/tmp/zl-har-$$.py"
+    py_har_rel="/tmp/zl-har-$$.py"
+    py_zip="$ROOTFS/tmp/zl-zip-$$.py"
+    py_zip_rel="/tmp/zl-zip-$$.py"
+
+    mkdir -p "$outdir" 2>/dev/null
+    rm -rf "$stage" "$zip_host" 2>/dev/null
+    rm -f "$out_zip" 2>/dev/null
+    mkdir -p "$stage/bodies" 2>/dev/null || die "无法创建临时目录（空间不足？）"
+
+    cp "$hostdir/requests.jsonl" "$stage/capture.jsonl" 2>/dev/null || : > "$stage/capture.jsonl"
+    cp "$hostdir/bodies/"* "$stage/bodies/" 2>/dev/null || true
+    [ -f "$hostdir/ws.jsonl" ] && cp "$hostdir/ws.jsonl" "$stage/ws.jsonl" 2>/dev/null
+    cp "$BASE/bin/zeeload" "$stage/engine-zeeload.sh" 2>/dev/null
+    cp "$ROOTFS$CAP_ADDON" "$stage/engine-capture_log.py" 2>/dev/null
+
+    flows=$(wc -l < "$stage/capture.jsonl" 2>/dev/null | tr -d ' \r'); [ -n "$flows" ] || flows=0
+    n_bodies=$(ls -1 "$stage/bodies" 2>/dev/null | wc -l | tr -d ' \r'); [ -n "$n_bodies" ] || n_bodies=0
+    {
+        say "export_time: $(date '+%Y-%m-%d %H:%M:%S %z')"
+        say "device: $(getprop ro.product.model) / $(getprop ro.build.display.id) / Android $(getprop ro.build.version.release)"
+        say "capture_stamp: $stamp"
+        say "flows: $flows"
+        say "body_files: $n_bodies"
+        say "session_data_dir: $hostdir (on-device path: $CAP_ROOT/$stamp)"
+        say "capture_log_sha256: $(sha256sum "$ROOTFS$CAP_ADDON" 2>/dev/null | cut -d' ' -f1)"
+        say "zeeload_script_sha256: $(sha256sum "$BASE/bin/zeeload" 2>/dev/null | cut -d' ' -f1)"
+        say "---- current capture state ----"
+        cat "$CAP_STATE" 2>/dev/null || say "(not running)"
+        say ""
+    } > "$stage/meta.txt"
+
+    cat > "$stage/README.txt" <<'TXT'
+极载 ZEEload · 抓包包
+======================
+本压缩包由 App「抓包」页面导出，包含一次抓包会话的完整记录：
+
+  capture.har              标准 HAR（HTTP Archive），可导入 Chrome DevTools / HAR 分析工具
+  capture.jsonl            原始记录：一行一个请求（完整请求/响应头、状态、耗时、正文文件引用）
+  bodies/                  请求/响应正文（每个最多 2MB，超出部分截断：truncated=true）
+  ws.jsonl                 WebSocket 消息（文本消息保留前 2KB 预览）
+  meta.txt                 会话信息与脚本版本指纹
+  engine-*.{sh,py}         生成数据时的引擎脚本与抓包 addon（用于核对版本）
+
+导入 Chrome DevTools：F12 → Network → 右键/导入 HAR（或先打开 DevTools → Network 再拖入 .har）。
+
+注意：
+  · 仅记录经过热点代理的 TCP 流量（443/https、80/http），UDP/QUIC 与应用层证书固定(pinning)的流量抓不到；
+  · 抓包数据可能包含登录令牌、Cookie、个人信息，分享前请确认对象并自行脱敏；
+  · 只用于你自己的车辆与设备，并遵守当地法律法规。
+TXT
+
+    # ---- 由 capture.jsonl + bodies 生成 HAR ----
+    cat > "$py_har" <<'PY'
+import base64, gzip, json, os, sys, zlib
+from datetime import datetime
+from urllib.parse import parse_qsl, urlsplit
+
+stage = sys.argv[1]
+
+
+def to_text(data, ctype):
+    if not data:
+        return "", None
+    ct = (ctype or "").lower()
+    binary_ct = any(k in ct for k in (
+        "image/", "audio/", "video/", "font/", "application/octet-stream",
+        "application/pdf", "application/zip", "application/x-gzip",
+        "application/vnd.android.package-archive"))
+    try:
+        s = data.decode("utf-8")
+        sample = s[:4096]
+        bad = sum(1 for ch in sample if ord(ch) < 9 or (13 < ord(ch) < 32))
+        if not binary_ct and bad <= max(1, len(sample) // 100):
+            return s, None
+    except Exception:
+        pass
+    return base64.b64encode(data).decode("ascii"), "base64"
+
+
+def hdrs(pairs):
+    return [{"name": str(k), "value": str(v)} for k, v in (pairs or [])]
+
+
+def hget(pairs, key):
+    for k, v in (pairs or []):
+        if str(k).lower() == key:
+            return str(v)
+    return ""
+
+
+entries = []
+src = os.path.join(stage, "capture.jsonl")
+if os.path.exists(src):
+    with open(src, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("type") != "http" or not r.get("status"):
+                continue
+            url = r.get("url") or ""
+            qs = [{"name": k, "value": v} for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+            req_ct = hget(r.get("req_headers"), "content-type")
+            resp_ct = hget(r.get("resp_headers"), "content-type") or r.get("resp_content_type") or ""
+            req_body = b""
+            rf = r.get("req_body_file")
+            if rf:
+                try:
+                    with open(os.path.join(stage, rf), "rb") as f:
+                        req_body = f.read()
+                except Exception:
+                    pass
+            resp_body = b""
+            sf = r.get("resp_body_file")
+            if sf:
+                try:
+                    with open(os.path.join(stage, sf), "rb") as f:
+                        resp_body = f.read()
+                except Exception:
+                    pass
+            # 流式捕获的大响应正文可能是原始压缩字节，仅用于 HAR 时尝试还原
+            enc = hget(r.get("resp_headers"), "content-encoding").lower()
+            if resp_body and enc in ("gzip", "x-gzip"):
+                try:
+                    resp_body = gzip.decompress(resp_body)
+                except Exception:
+                    pass
+            elif resp_body and enc == "deflate":
+                try:
+                    resp_body = zlib.decompress(resp_body)
+                except Exception:
+                    try:
+                        resp_body = zlib.decompress(resp_body, -zlib.MAX_WBITS)
+                    except Exception:
+                        pass
+            req_text, req_enc = to_text(req_body, req_ct)
+            resp_text, resp_enc = to_text(resp_body, resp_ct)
+            req_obj = {
+                "method": r.get("method") or "GET",
+                "url": url,
+                "httpVersion": r.get("http_version") or "HTTP/1.1",
+                "cookies": [],
+                "headers": hdrs(r.get("req_headers")),
+                "queryString": qs,
+                "headersSize": -1,
+                "bodySize": int(r.get("req_body_size") or 0),
+            }
+            if req_body:
+                post = {"mimeType": req_ct or "application/octet-stream", "text": req_text}
+                if req_enc == "base64":
+                    post["encoding"] = "base64"
+                req_obj["postData"] = post
+            content = {
+                "size": len(resp_body) if resp_body else int(r.get("resp_body_size") or 0),
+                "mimeType": resp_ct or "application/octet-stream",
+            }
+            if resp_body:
+                content["text"] = resp_text
+                if resp_enc == "base64":
+                    content["encoding"] = "base64"
+            t = float(r.get("t") or 0)
+            try:
+                started = datetime.fromtimestamp(t).astimezone().isoformat(timespec="milliseconds")
+            except Exception:
+                started = ""
+            dur = float(r.get("duration_ms") or 0)
+            entries.append({
+                "startedDateTime": started,
+                "time": dur,
+                "request": req_obj,
+                "response": {
+                    "status": int(r.get("status") or 0),
+                    "statusText": r.get("reason") or "",
+                    "httpVersion": r.get("resp_http_version") or r.get("http_version") or "HTTP/1.1",
+                    "cookies": [],
+                    "headers": hdrs(r.get("resp_headers")),
+                    "content": content,
+                    "redirectURL": "",
+                    "headersSize": -1,
+                    "bodySize": int(r.get("resp_body_size") or 0),
+                },
+                "cache": {},
+                "timings": {"send": 0, "wait": max(0.0, dur), "receive": 0},
+            })
+
+har = {"log": {"version": "1.2", "creator": {"name": "ZEEload Capture", "version": "1.3"}, "entries": entries}}
+with open(os.path.join(stage, "capture.har"), "w", encoding="utf-8") as fh:
+    json.dump(har, fh, ensure_ascii=False)
+print(len(entries))
+PY
+    har_n=$(chroot_run /usr/bin/python3 "$py_har_rel" "$stage_rel" 2>/dev/null | tail -n 1 | tr -d ' \r')
+    [ -f "$stage/capture.har" ] || warn "HAR 生成失败（已保留 capture.jsonl 与 bodies）"
+
+    # ---- 打包 zip ----
+    cat > "$py_zip" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
+        files.sort()
+        for f in files:
+            p = os.path.join(root, f)
+            z.write(p, os.path.relpath(p, src))
+PY
+    chroot_run /usr/bin/python3 "$py_zip_rel" "$stage_rel" "$zip_rel" >/dev/null 2>&1
+    if [ -s "$zip_host" ]; then
+        cp "$zip_host" "$out_zip" 2>/dev/null
+    fi
+    if [ -s "$out_zip" ]; then
+        chmod 644 "$out_zip" 2>/dev/null
+        rm -rf "$stage" "$zip_host" "$py_har" "$py_zip" 2>/dev/null
+        sz=$(stat -c %s "$out_zip" 2>/dev/null)
+        say "[ok] 抓包导出包已生成：$out_zip"
+        say "     大小：${sz:-?} 字节  请求数：$flows  正文文件：$n_bodies  HAR 条目：${har_n:-?}"
+        say "     内含 capture.har / capture.jsonl / bodies/ / ws.jsonl / meta.txt / README.txt"
+        return 0
+    fi
+    rm -rf "$stage" "$zip_host" "$py_har" "$py_zip" 2>/dev/null
+    die "打包抓包数据失败（空间不足？）"
+}
+
+cmd_capture() {
+    local sub=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$sub" in
+        start) cap_start "$@" ;;
+        stop) cap_stop_session 0 ;;
+        pause) cap_pause 1 ;;
+        resume) cap_pause 0 ;;
+        status) cap_status ;;
+        log) cap_log "$@" ;;
+        list) cap_list ;;
+        body) cap_body "$@" ;;
+        export) cap_export "$@" ;;
+        -h|--help|help) usage ;;
+        *) usage; exit 1 ;;
+    esac
+}
+
 usage() {
     cat <<'TXT'
 极载 ZEEload · Android(root) 版
@@ -516,7 +1128,26 @@ usage() {
   zeeload diag                 一键诊断信息
   zeeload export               收集诊断+最近日志打成 zip 到 /sdcard/zeeload/export/（反馈问题用）
 
-选项：
+抓包模式（与劫持会话互斥，独立端口 18081 / 独立数据目录）：
+  zeeload capture start [选项] 开始抓包：热点 TCP/443(+80) → mitmproxy 全量解密 → 记录所有请求/响应
+  zeeload capture pause        暂停记录（流量仍走代理转发）
+  zeeload capture resume       继续记录
+  zeeload capture stop         停止抓包、卸载规则、网络恢复（数据保留在 /opt/zeeload/capture/<stamp>）
+  zeeload capture status       抓包状态、规则、已抓条数与数据大小
+  zeeload capture log [N]      查看抓包代理日志（-f 跟随）
+  zeeload capture list         列出历史抓包会话
+  zeeload capture export [stamp] 打包 zip（capture.har + capture.jsonl + bodies/…）到 /sdcard/zeeload/capture-export/
+  zeeload capture body <stamp> <bodies/文件> [字节数]   输出正文 base64（App 详情页用）
+
+抓包选项（zeeload capture start）：
+  --port <端口>       mitmproxy 监听端口，默认 18081
+  --iface <网卡>      手动指定热点接口（默认自动探测）
+  --client <IP>       只抓来自该 IP 的流量（默认热点内全部设备）
+  --no-http           不抓 80 端口的明文 HTTP（默认同时抓）
+  --keep-quic         不拒绝 UDP/443（默认拒绝，让 App 回退到可抓的 TCP）
+  --body-limit <KB>   单个请求/响应正文最多保存多少 KB，默认 2048
+
+侧载选项（zeeload start）：
   --pkg <包名|ALL>   注入哪个「已安装应用」的更新条目，默认 ALL
   --port <端口>      mitmproxy 透明监听端口，默认 18080
   --iface <网卡>     手动指定热点接口（默认自动探测 mApInterfaceName，如 wlan1）
@@ -547,6 +1178,7 @@ case "${1:-}" in
     log) shift; cmd_log "$@" ;;
     diag) cmd_diag ;;
     export) cmd_export ;;
+    capture) shift; cmd_capture "$@" ;;
     -h|--help|help) usage ;;
     *) usage; exit 1 ;;
 esac

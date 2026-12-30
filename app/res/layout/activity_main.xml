@@ -55,6 +55,22 @@
             </LinearLayout>
 
             <TextView
+                android:id="@+id/btnCapture"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/btn_secondary"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:paddingLeft="13dp"
+                android:paddingRight="13dp"
+                android:text="抓包"
+                android:textColor="@color/primary"
+                android:textSize="13sp" />
+
+            <TextView
                 android:id="@+id/btnHelp"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
