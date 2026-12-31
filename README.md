@@ -7,6 +7,7 @@
 - **App**：本仓库 [Releases](https://github.com/djzhao627/ZEEload-Android/releases) 提供 `zeeload-app.apk`（当前 v1.4，debug 签名，minSdk 26 / targetSdk 34）。
 - **引擎包**：Release [engine-1.4](https://github.com/djzhao627/ZEEload-Android/releases/tag/engine-1.4) 提供 `zeeload-engine-arm64.tar.gz`（约 76 MB，解压后约 260 MB：Ubuntu 24.04 chroot + Python 3.12 + mitmproxy 12.3.2 + addon + 主控脚本）。
 - **源码**：本仓库包含主控脚本 `bin/zeeload`、addon `addon/zeekr_log.py`（侧载注入）、`addon/capture_log.py`（抓包）与 App 源码 `app/`。
+- **第三方工具（转载）**：Release [cabin-1.4.6](https://github.com/djzhao627/ZEEload-Android/releases/tag/cabin-1.4.6) 提供别人开发的「极装助手-Cabin」`jizhuang-zhushou-Cabin-1.4.6.apk`（包名 `com.jizhuang.cabin`，v1.4.6，SHA-256 `e63b12ff…`）；**不是本项目代码，未做审计**，仅方便下载。
 - **首次使用**：装好 App 后点标题栏「环境」→「在线下载并部署」（或把引擎包拷到平板后「从本地导入」），App 会用 root 把引擎解压到 `/data/local/zeeload` 并自动检测；前提是设备已 root 且为 arm64（见下方「环境检测与一键部署」）。
 
 ## 平板上的实际部署
